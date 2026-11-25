@@ -7,120 +7,192 @@
 
 import SwiftUI
 import AVFoundation
+import AVKit
 
 struct MergeVideosView: View {
     @EnvironmentObject var lang: LanguageManager
     @Environment(\.presentationMode) var presentationMode
     @StateObject private var viewModel = MergeVideosViewModel()
-    
+
+    private var surfaceBackground: Color { Color(nsColor: .textBackgroundColor).opacity(0.45) }
+    private var hairlineColor: Color { Color.primary.opacity(0.08) }
+
     var body: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 16) {
             // Header
-            HStack {
+            HStack(spacing: 12) {
                 Text(lang.t("merge.title"))
-                    .font(.title2)
-                    .fontWeight(.bold)
+                    .font(.system(size: 18, weight: .semibold))
+
+                if !viewModel.selectedVideoURLs.isEmpty {
+                    Text("\(viewModel.selectedVideoURLs.count) · \(MergeVideosViewModel.formatDuration(viewModel.totalDuration))")
+                        .font(.system(size: 12, weight: .regular))
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                }
+
                 Spacer()
+
                 Button(action: {
                     if !viewModel.isProcessing {
+                        viewModel.stopPreview()
                         presentationMode.wrappedValue.dismiss()
                     }
                 }) {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.title2)
+                        .font(.system(size: 16))
                         .foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
                 .disabled(viewModel.isProcessing)
             }
-            .padding(.top, 10)
-            
-            // List of selected videos
-            VStack(alignment: .leading, spacing: 8) {
-                Text(lang.t("merge.list_title"))
-                    .font(.headline)
-                    .foregroundColor(.secondary)
-                
-                if viewModel.selectedVideoURLs.isEmpty {
-                    VStack {
-                        Spacer()
-                        Image(systemName: "film.fill")
-                            .font(.system(size: 40))
-                            .foregroundColor(.secondary.opacity(0.5))
-                            .padding(.bottom, 8)
-                        Text(lang.t("merge.empty_state"))
+
+            // Main Split: Clips + Settings (Left) | Live Preview (Right)
+            HStack(alignment: .top, spacing: 16) {
+                VStack(spacing: 12) {
+                    // Clip List
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(lang.t("merge.list_title"))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundColor(.secondary)
-                        Spacer()
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 200)
-                    .background(Color(nsColor: .textBackgroundColor).opacity(0.5))
-                    .cornerRadius(8)
-                } else {
-                    List {
-                        ForEach(Array(viewModel.selectedVideoURLs.enumerated()), id: \.offset) { index, url in
-                            HStack {
-                                Text("\(index + 1).")
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
-                                    .frame(width: 24, alignment: .leading)
-                                
-                                Text(url.lastPathComponent)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                
+
+                        if viewModel.selectedVideoURLs.isEmpty {
+                            VStack(spacing: 8) {
                                 Spacer()
-                                
-                                HStack(spacing: 12) {
-                                    Button(action: { viewModel.moveUp(index: index) }) {
-                                        Image(systemName: "arrow.up")
-                                            .foregroundColor(index > 0 ? .primary : .secondary.opacity(0.3))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(index == 0 || viewModel.isProcessing)
-                                    
-                                    Button(action: { viewModel.moveDown(index: index) }) {
-                                        Image(systemName: "arrow.down")
-                                            .foregroundColor(index < viewModel.selectedVideoURLs.count - 1 ? .primary : .secondary.opacity(0.3))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(index == viewModel.selectedVideoURLs.count - 1 || viewModel.isProcessing)
-                                    
-                                    Button(action: { viewModel.removeVideo(at: index) }) {
-                                        Image(systemName: "trash")
-                                            .foregroundColor(.red)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(viewModel.isProcessing)
-                                }
+                                Image(systemName: "film")
+                                    .font(.system(size: 28, weight: .regular))
+                                    .foregroundColor(.secondary.opacity(0.5))
+                                Text(lang.t("merge.empty_state"))
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.center)
+                                Spacer()
                             }
-                            .padding(.vertical, 4)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(surfaceBackground)
+                            .cornerRadius(8)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairlineColor, lineWidth: 1))
+                        } else {
+                            ScrollView {
+                                LazyVStack(spacing: 4) {
+                                    ForEach(Array(viewModel.selectedVideoURLs.enumerated()), id: \.offset) { index, url in
+                                        clipRow(index: index, url: url)
+                                    }
+                                }
+                                .padding(8)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(surfaceBackground)
+                            .cornerRadius(8)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairlineColor, lineWidth: 1))
                         }
                     }
-                    .listStyle(.plain)
-                    .frame(minHeight: 200)
-                    .background(Color(nsColor: .textBackgroundColor).opacity(0.5))
+
+                    // Music Selection
+                    HStack(spacing: 8) {
+                        Image(systemName: "music.note")
+                            .font(.system(size: 13))
+                            .frame(width: 16)
+                            .foregroundColor(viewModel.selectedMusicURL != nil ? .accentColor : .secondary)
+
+                        if let musicURL = viewModel.selectedMusicURL {
+                            Text(musicURL.lastPathComponent)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            Spacer()
+
+                            Button(action: { viewModel.clearMusic() }) {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(viewModel.isProcessing)
+                        } else {
+                            Text(lang.t("merge.music_optional"))
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+
+                            Spacer()
+
+                            Button(action: { viewModel.openMusicSelector() }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus")
+                                    Text(lang.t("merge.add_music_button"))
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(viewModel.isProcessing)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(surfaceBackground)
                     .cornerRadius(8)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairlineColor, lineWidth: 1))
+
+                    // Quality Slider
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "aqi.medium")
+                                .font(.system(size: 13))
+                                .frame(width: 16)
+                                .foregroundColor(.secondary)
+                            Text(lang.t("quality.title"))
+                                .font(.system(size: 12, weight: .medium))
+                            Spacer()
+                            HStack(spacing: 4) {
+                                Text("\(Int(viewModel.quality))%")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundColor(.accentColor)
+                                if let estMB = viewModel.estimatedOutputSizeMB {
+                                    Text(String(format: "· ~%.1f MB", estMB))
+                                        .font(.system(size: 11))
+                                        .monospacedDigit()
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        Slider(value: $viewModel.quality, in: 1...100, step: 1)
+                            .tint(.accentColor)
+                            .disabled(viewModel.isProcessing)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(surfaceBackground)
+                    .cornerRadius(8)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairlineColor, lineWidth: 1))
                 }
+                .frame(width: 344)
+
+                // Right Column: Live Clip Preview
+                previewPane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            
+
             // Error / Progress Display
             if let errorMsg = viewModel.errorMessage {
-                HStack {
+                HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13))
                         .foregroundColor(.red)
                     Text(errorMsg)
                         .font(.system(size: 12))
                         .foregroundColor(.red)
                     Spacer()
                 }
-                .padding(10)
+                .padding(12)
                 .background(Color.red.opacity(0.1))
-                .cornerRadius(6)
+                .cornerRadius(8)
             }
-            
+
             if viewModel.isProcessing || viewModel.progress == 100 {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(viewModel.statusMessage)
                             .font(.system(size: 12, weight: .medium))
@@ -129,6 +201,7 @@ struct MergeVideosView: View {
                         if viewModel.isProcessing {
                             Text("\(Int(viewModel.progress))%")
                                 .font(.system(size: 12, weight: .semibold))
+                                .monospacedDigit()
                                 .foregroundColor(.accentColor)
                         }
                     }
@@ -137,38 +210,37 @@ struct MergeVideosView: View {
                             .tint(.accentColor)
                     }
                 }
-                .padding(10)
+                .padding(12)
                 .background(viewModel.progress == 100 ? Color.green.opacity(0.1) : Color.accentColor.opacity(0.1))
-                .cornerRadius(6)
+                .cornerRadius(8)
             }
-            
+
             // Actions
-            HStack(spacing: 16) {
-                Button(action: {
-                    viewModel.openFileSelector()
-                }) {
-                    HStack {
+            HStack(spacing: 12) {
+                Button(action: { viewModel.openFileSelector() }) {
+                    HStack(spacing: 6) {
                         Image(systemName: "plus.circle")
                         Text(lang.t("merge.add_button"))
                     }
+                    .font(.system(size: 13, weight: .medium))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 8)
                     .background(Color(nsColor: .controlColor))
                     .cornerRadius(8)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairlineColor, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .disabled(viewModel.isProcessing)
-                
-                Button(action: {
-                    viewModel.startMerge()
-                }) {
-                    HStack {
+
+                Button(action: { viewModel.startMerge() }) {
+                    HStack(spacing: 6) {
                         Image(systemName: "film.stack")
                         Text(lang.t("merge.start_button"))
                     }
+                    .font(.system(size: 13, weight: .medium))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(viewModel.selectedVideoURLs.count > 1 ? Color.accentColor : Color.gray)
+                    .padding(.vertical, 8)
+                    .background(viewModel.selectedVideoURLs.count > 1 ? Color.accentColor : Color.secondary.opacity(0.25))
                     .foregroundColor(.white)
                     .cornerRadius(8)
                 }
@@ -176,10 +248,146 @@ struct MergeVideosView: View {
                 .disabled(viewModel.selectedVideoURLs.count < 2 || viewModel.isProcessing)
             }
         }
-        .padding(24)
-        .frame(width: 500, height: 450)
-        .onAppear {
-            viewModel.setLanguageManager(lang)
+        .padding(20)
+        .frame(width: 760, height: 520)
+        .onAppear { viewModel.setLanguageManager(lang) }
+        .onDisappear { viewModel.stopPreview() }
+    }
+
+    @ViewBuilder
+    private func clipRow(index: Int, url: URL) -> some View {
+        let isSelected = viewModel.selectedPreviewURL == url
+        let meta = viewModel.clipMeta[url]
+
+        HStack(spacing: 8) {
+            Text("\(index + 1).")
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundColor(.secondary)
+                .frame(width: 20, alignment: .leading)
+
+            ZStack {
+                if let thumb = meta?.thumbnail {
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Color.primary.opacity(0.06)
+                    Image(systemName: "film")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .frame(width: 56, height: 32)
+            .cornerRadius(4)
+            .clipped()
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(url.lastPathComponent)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let dur = meta?.duration, dur > 0 {
+                    Text(MergeVideosViewModel.formatDuration(dur))
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 8) {
+                Button(action: { viewModel.moveUp(index: index) }) {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(index > 0 ? .secondary : .secondary.opacity(0.3))
+                        .frame(width: 16, height: 16)
+                }
+                .buttonStyle(.plain)
+                .disabled(index == 0 || viewModel.isProcessing)
+
+                Button(action: { viewModel.moveDown(index: index) }) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(index < viewModel.selectedVideoURLs.count - 1 ? .secondary : .secondary.opacity(0.3))
+                        .frame(width: 16, height: 16)
+                }
+                .buttonStyle(.plain)
+                .disabled(index == viewModel.selectedVideoURLs.count - 1 || viewModel.isProcessing)
+
+                Button(action: { viewModel.removeVideo(at: index) }) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                        .foregroundColor(.red.opacity(0.85))
+                        .frame(width: 16, height: 16)
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isProcessing)
+            }
         }
+        .padding(8)
+        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        .cornerRadius(6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isSelected ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            viewModel.selectForPreview(url)
+        }
+    }
+
+    @ViewBuilder
+    private var previewPane: some View {
+        VStack(spacing: 0) {
+            if let previewURL = viewModel.selectedPreviewURL {
+                VideoPlayer(player: viewModel.previewPlayer)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
+                    .clipped()
+
+                Divider()
+
+                let meta = viewModel.clipMeta[previewURL]
+                HStack(spacing: 8) {
+                    Text(previewURL.lastPathComponent)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    if let meta {
+                        let details = [
+                            meta.resolutionText,
+                            meta.duration > 0 ? MergeVideosViewModel.formatDuration(meta.duration) : ""
+                        ].filter { !$0.isEmpty }.joined(separator: " · ")
+                        if !details.isEmpty {
+                            Text(details)
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .padding(12)
+                .background(surfaceBackground)
+            } else {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "play.rectangle")
+                        .font(.system(size: 28, weight: .regular))
+                        .foregroundColor(.secondary.opacity(0.45))
+                    Text(lang.t("merge.preview_empty"))
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(surfaceBackground)
+            }
+        }
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairlineColor, lineWidth: 1))
     }
 }

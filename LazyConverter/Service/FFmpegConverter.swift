@@ -1364,6 +1364,8 @@ class FFmpegConverter {
     /// Automatically detects which inputs have audio and handles all combinations.
     func mergeVideos(
         urls: [URL],
+        musicURL: URL? = nil,
+        quality: Int = 70,
         outputURL: URL,
         progressCallback: @escaping (Double) -> Void,
         completionCallback: @escaping (Result<URL, FFmpegError>) -> Void
@@ -1386,7 +1388,13 @@ class FFmpegConverter {
 
             let inputs = self.probeMergeInputsSync(for: urls)
             let totalDuration = inputs.reduce(0.0) { $0 + $1.duration }
-            let arguments = self.buildMergeVideosCommand(inputs: inputs, outputURL: outputURL)
+            let arguments = self.buildMergeVideosCommand(
+                inputs: inputs,
+                musicURL: musicURL,
+                quality: quality,
+                totalDuration: totalDuration,
+                outputURL: outputURL
+            )
             self.logCommand(executablePath: ffmpegPath, arguments: arguments)
             self.executeFFmpeg(
                 executablePath: ffmpegPath,
@@ -1399,14 +1407,20 @@ class FFmpegConverter {
 
     /// Builds the FFmpeg arguments for merging N videos using filter_complex concat.
     /// All inputs are scaled + padded to the largest resolution found among inputs.
-    /// Handles three audio scenarios: all have audio, none have audio, or mixed.
-    private func buildMergeVideosCommand(inputs: [MergeInputInfo], outputURL: URL) -> [String] {
+    /// Handles three audio scenarios: all have audio, none have audio, or mixed, plus optional background music.
+    private func buildMergeVideosCommand(
+        inputs: [MergeInputInfo],
+        musicURL: URL? = nil,
+        quality: Int = 70,
+        totalDuration: Double,
+        outputURL: URL
+    ) -> [String] {
         let n = inputs.count
         var arguments: [String] = []
 
         // Determine the target canvas from the largest width and height across inputs
-        let maxW = max(2, inputs.map { $0.width }.max() ?? 1920)
-        let maxH = max(2, inputs.map { $0.height }.max() ?? 1080)
+        let maxW = max(2, inputs.map { $0.width }.filter { $0 > 0 }.max() ?? 1920)
+        let maxH = max(2, inputs.map { $0.height }.filter { $0 > 0 }.max() ?? 1080)
         // Ensure even dimensions (required by most codecs)
         let targetW = maxW % 2 == 0 ? maxW : maxW + 1
         let targetH = maxH % 2 == 0 ? maxH : maxH + 1
@@ -1431,15 +1445,23 @@ class FFmpegConverter {
                     audioInputIndex[i] = i
                 } else {
                     // Add a silent audio source whose duration matches this video
+                    let durStr = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), input.duration)
                     arguments += [
                         "-f", "lavfi",
-                        "-t", String(format: "%.3f", input.duration),
+                        "-t", durStr,
                         "-i", "anullsrc=r=44100:cl=stereo"
                     ]
                     audioInputIndex[i] = nextInputIndex
                     nextInputIndex += 1
                 }
             }
+        }
+
+        var musicInputIndex: Int?
+        if let music = musicURL {
+            musicInputIndex = nextInputIndex
+            nextInputIndex += 1
+            arguments += ["-stream_loop", "-1", "-i", music.path]
         }
 
         var filterGraph = ""
@@ -1454,26 +1476,79 @@ class FFmpegConverter {
                 filterGraph += "[\(aIdx):a]"
             }
         }
-        filterGraph += "concat=n=\(n):v=1:a=\(includeAudio ? 1 : 0)"
+
+        let hasMusic = musicInputIndex != nil
+        let outputHasAudio = includeAudio || hasMusic
+
         if includeAudio {
-            filterGraph += "[outv][outa]"
+            filterGraph += "concat=n=\(n):v=1:a=1[outv]"
+            if hasMusic {
+                filterGraph += "[concat_a];"
+            } else {
+                filterGraph += "[outa]"
+            }
         } else {
-            filterGraph += "[outv]"
+            filterGraph += "concat=n=\(n):v=1:a=0[outv]"
+            if hasMusic {
+                filterGraph += ";"
+            }
+        }
+
+        if let mIdx = musicInputIndex {
+            let durStr = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), max(0.001, totalDuration))
+            filterGraph += "[\(mIdx):a]atrim=0:\(durStr),asetpts=PTS-STARTPTS[music];"
+            if includeAudio {
+                filterGraph += "[concat_a][music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[outa]"
+            } else {
+                filterGraph += "[music]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[outa]"
+            }
         }
 
         arguments += ["-filter_complex", filterGraph]
         arguments += ["-map", "[outv]"]
-        if includeAudio {
+        if outputHasAudio {
             arguments += ["-map", "[outa]"]
         }
-        arguments += ["-c:v", "h264_videotoolbox"]
-        arguments += ["-q:v", "65"]
-        if includeAudio {
-            arguments += ["-c:a", "aac", "-b:a", "128k"]
+        let clampedQuality = max(1, min(100, quality))
+        let totalInputBytes = inputs.reduce(Int64(0)) { sum, input in
+            let size = (try? FileManager.default.attributesOfItem(atPath: input.url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return sum + size
+        }
+        arguments += ["-c:v", "h264_videotoolbox", "-profile:v", "high", "-spatial_aq", "1"]
+        if let targetVideoKbps = Self.mergeTargetVideoKbps(
+            totalInputBytes: totalInputBytes,
+            totalDuration: totalDuration,
+            includeAudio: includeAudio,
+            quality: clampedQuality
+        ) {
+            arguments += [
+                "-b:v", "\(targetVideoKbps)k",
+                "-maxrate:v", "\(Int(Double(targetVideoKbps) * 1.5))k",
+                "-bufsize:v", "\(targetVideoKbps * 2)k"
+            ]
+        } else {
+            arguments += ["-q:v", "\(clampedQuality)"]
+        }
+        if outputHasAudio {
+            arguments += ["-c:a", "aac", "-b:a", "192k"]
         }
         arguments += ["-progress", "pipe:1", "-y", outputURL.path]
 
         return arguments
+    }
+
+    /// Computes target video bitrate (kbps) from combined clip byte sizes scaled around the 70% quality default.
+    static func mergeTargetVideoKbps(
+        totalInputBytes: Int64,
+        totalDuration: Double,
+        includeAudio: Bool,
+        quality: Int
+    ) -> Int? {
+        guard totalDuration > 0, totalInputBytes > 0 else { return nil }
+        let clampedQuality = max(1, min(100, quality))
+        let sourceTotalKbps = (Double(totalInputBytes) * 8.0 / totalDuration) / 1024.0
+        let baseVideoKbps = max(50.0, sourceTotalKbps - (includeAudio ? 128.0 : 0.0))
+        return max(50, Int(baseVideoKbps * (Double(clampedQuality) / 70.0)))
     }
 
     private func probeMergeInputsSync(for urls: [URL]) -> [MergeInputInfo] {
@@ -1514,6 +1589,24 @@ class FFmpegConverter {
                         if codecType == "video" && width == 0 {
                             width = stream["width"] as? Int ?? 0
                             height = stream["height"] as? Int ?? 0
+
+                            var rotation = 0
+                            if let sideDataList = stream["side_data_list"] as? [[String: Any]] {
+                                for sideData in sideDataList {
+                                    if let rot = sideData["rotation"] as? Int {
+                                        rotation = rot
+                                    } else if let rot = sideData["rotation"] as? Double {
+                                        rotation = Int(rot)
+                                    }
+                                }
+                            }
+                            if rotation == 0, let tags = stream["tags"] as? [String: Any],
+                               let rotateStr = tags["rotate"] as? String, let rot = Int(rotateStr) {
+                                rotation = rot
+                            }
+                            if abs(rotation) == 90 || abs(rotation) == 270 {
+                                swap(&width, &height)
+                            }
                         }
                         if codecType == "audio" {
                             hasAudio = true

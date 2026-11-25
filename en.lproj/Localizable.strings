@@ -175,6 +175,9 @@
 "merge.status.starting" = "Preparing to merge videos…";
 "merge.status.processing" = "Merging videos…";
 "merge.status.success" = "Videos merged successfully!";
+"merge.music_optional" = "Background music";
+"merge.add_music_button" = "Add Music";
+"merge.preview_empty" = "Select a video to preview";
 "denoise.title" = "Noise Reduction";
 "denoise.subtle" = "Subtle";
 "denoise.medium" = "Medium";

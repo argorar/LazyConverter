@@ -175,6 +175,9 @@
 "merge.status.starting" = "Videos werden zum Zusammenführen vorbereitet…";
 "merge.status.processing" = "Videos werden zusammengeführt…";
 "merge.status.success" = "Videos erfolgreich zusammengeführt!";
+"merge.music_optional" = "Hintergrundmusik";
+"merge.add_music_button" = "Musik hinzufügen";
+"merge.preview_empty" = "Video zur Vorschau auswählen";
 "denoise.title" = "Rauschunterdrückung";
 "denoise.subtle" = "Dezent";
 "denoise.medium" = "Mittel";

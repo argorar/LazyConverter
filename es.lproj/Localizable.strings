@@ -175,6 +175,9 @@
 "merge.status.starting" = "Preparando para unir videos…";
 "merge.status.processing" = "Uniendo videos…";
 "merge.status.success" = "¡Videos unidos exitosamente!";
+"merge.music_optional" = "Música de fondo";
+"merge.add_music_button" = "Agregar Música";
+"merge.preview_empty" = "Selecciona un video para previsualizar";
 "denoise.title" = "Reducción de Ruido";
 "denoise.subtle" = "Sutil";
 "denoise.medium" = "Medio";
