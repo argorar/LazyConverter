@@ -19,6 +19,19 @@ extension VideoColorInfo {
         pixelFormat.contains("10") || pixelFormat.hasPrefix("p010")
     }
 
+    var isHDR: Bool {
+        colorTrc == "smpte2084" || colorTrc == "arib-std-b67"
+    }
+
+    func ffmpegScaleColorMatrix() -> String {
+        switch colorSpace {
+        case "bt470bg", "smpte170m", "bt601": return "smpte170m"
+        case "bt2020nc", "bt2020ncl", "bt2020", "bt2020c", "bt2020cl": return "bt2020"
+        case "smpte240m": return "smpte240m"
+        default: return "bt709"
+        }
+    }
+
     func superCompressionHEVCPixelFormat() -> String {
         isTenBit ? "p010le" : "yuv420p"
     }

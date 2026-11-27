@@ -440,7 +440,7 @@ struct SettingsPanel: View {
     @ViewBuilder
     private var colorAdjustmentsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 8) {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 16, weight: .medium))
                     .foregroundColor(.accentColor)
@@ -448,56 +448,79 @@ struct SettingsPanel: View {
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 if viewModel.colorAdjustments.isModified {
-                    Button(lang.t("reset")) {
+                    Button(action: {
                         viewModel.resetColorAdjustments()
+                    }) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.secondary)
                     }
-                    .font(.system(size: 11, weight: .medium))
                     .buttonStyle(.plain)
+                    .help(lang.t("color.reset"))
                 }
             }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(lang.t("brightness")).font(.system(size: 12))
-                    Spacer()
-                    Text(String(format: "%.2f", viewModel.colorAdjustments.brightness))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.accentColor)
-                }
-                Slider(value: viewModel.brightness, in: -1.0...1.0)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(lang.t("contrast")).font(.system(size: 12))
-                    Spacer()
-                    Text(String(format: "%.2f", viewModel.colorAdjustments.contrast))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.accentColor)
-                }
-                Slider(value: viewModel.contrast, in: 0.0...2.0)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(lang.t("gamma")).font(.system(size: 12))
-                    Spacer()
-                    Text(String(format: "%.2f", viewModel.colorAdjustments.gamma))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.accentColor)
-                }
-                Slider(value: viewModel.gamma, in: 0.5...2.5)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(lang.t("saturation")).font(.system(size: 12))
-                    Spacer()
-                    Text(String(format: "%.2f", viewModel.colorAdjustments.saturation))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.accentColor)
-                }
-                Slider(value: viewModel.saturation, in: 0.0...2.0)
+
+            colorSliderRow(
+                title: lang.t("color.brightness"),
+                value: viewModel.brightness,
+                range: -1.0...1.0,
+                defaultValue: ColorAdjustments.default.brightness
+            )
+            colorSliderRow(
+                title: lang.t("color.contrast"),
+                value: viewModel.contrast,
+                range: 0.0...2.0,
+                defaultValue: ColorAdjustments.default.contrast
+            )
+            colorSliderRow(
+                title: lang.t("color.gamma"),
+                value: viewModel.gamma,
+                range: 0.5...2.5,
+                defaultValue: ColorAdjustments.default.gamma
+            )
+            colorSliderRow(
+                title: lang.t("color.saturation"),
+                value: viewModel.saturation,
+                range: 0.0...2.0,
+                defaultValue: ColorAdjustments.default.saturation
+            )
+
+            if viewModel.videoInfo?.colorInfo.isHDR == true && viewModel.colorAdjustments.isModified {
+                Text(lang.t("color.hdr_note"))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
             }
         }
         .padding(12)
-        .adaptiveCard(useGlass: theme.surfaceStyle == .glass, cornerRadius: 12, material: .hudWindow, fallbackColor: Color(nsColor: .separatorColor), fallbackOpacity: 0.3)
+        .adaptiveCard(useGlass: theme.surfaceStyle == .glass, cornerRadius: 8, material: .hudWindow, fallbackColor: Color(nsColor: .separatorColor), fallbackOpacity: 0.3)
+        .disabled(viewModel.superCompression)
+        .opacity(viewModel.superCompression ? 0.5 : 1.0)
+    }
+
+    @ViewBuilder
+    private func colorSliderRow(
+        title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        defaultValue: Double
+    ) -> some View {
+        let isChanged = abs(value.wrappedValue - defaultValue) > 0.001
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12))
+                Spacer()
+                Text(String(format: "%.2f", value.wrappedValue))
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundColor(isChanged ? .accentColor : .secondary)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                value.wrappedValue = defaultValue
+            }
+            Slider(value: value, in: range)
+        }
     }
 
     @ViewBuilder

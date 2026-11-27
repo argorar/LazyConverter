@@ -6,6 +6,7 @@
 //
 
 
+import CoreImage
 import Foundation
 
 struct ColorAdjustments: Codable, Equatable {
@@ -20,7 +21,7 @@ struct ColorAdjustments: Codable, Equatable {
         self != .default
     }
     
-    func toFFmpegFilter() -> String? {
+    func toFFmpegFilter(colorInfo: VideoColorInfo? = nil) -> String? {
         guard isModified else { return nil }
         
         var filters: [String] = []
@@ -28,8 +29,14 @@ struct ColorAdjustments: Codable, Equatable {
         func fmt(_ value: Double) -> String {
             String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value)
         }
+
+        if let colorInfo {
+            let matrix = colorInfo.ffmpegScaleColorMatrix()
+            let range = colorInfo.validFFmpegRange()
+            filters.append("scale=in_color_matrix=\(matrix):in_range=\(range),format=rgb24")
+        }
         
-        // Match CIColorControls saturation via RGB luma mix (Rec.709)
+        // Match Core Image Rec.709 luma mix saturation
         if saturation != 1.0 {
             let s = saturation
             let lr = 0.2126
@@ -40,23 +47,11 @@ struct ColorAdjustments: Codable, Equatable {
             let b = (1.0 - s) * lg
             let c = (1.0 - s) * lb
             
-            let rr = a + s
-            let rg = b
-            let rb = c
-            
-            let gr = a
-            let gg = b + s
-            let gb = c
-            
-            let br = a
-            let bg = b
-            let bb = c + s
-            
             filters.append(
                 "colorchannelmixer=" +
-                "rr=\(fmt(rr)):rg=\(fmt(rg)):rb=\(fmt(rb)):" +
-                "gr=\(fmt(gr)):gg=\(fmt(gg)):gb=\(fmt(gb)):" +
-                "br=\(fmt(br)):bg=\(fmt(bg)):bb=\(fmt(bb))"
+                "rr=\(fmt(a + s)):rg=\(fmt(b)):rb=\(fmt(c)):" +
+                "gr=\(fmt(a)):gg=\(fmt(b + s)):gb=\(fmt(c)):" +
+                "br=\(fmt(a)):bg=\(fmt(b)):bb=\(fmt(c + s))"
             )
         }
         
@@ -65,20 +60,74 @@ struct ColorAdjustments: Codable, Equatable {
             let escaped = expr.replacingOccurrences(of: ",", with: "\\,")
             filters.append("lutrgb=r='\(escaped)':g='\(escaped)':b='\(escaped)'")
         }
+
+        if let colorInfo {
+            let matrix = colorInfo.ffmpegScaleColorMatrix()
+            let range = colorInfo.validFFmpegRange()
+            filters.append("scale=out_color_matrix=\(matrix):out_range=\(range)")
+        }
         
         return filters.joined(separator: ",")
     }
-    
-    // Conversión para Core Image (para que coincida con FFmpeg)
-    var ciColorControlsValues: (brightness: Double, contrast: Double, saturation: Double) {
-        return (
-            brightness: brightness,
-            contrast: contrast,
-            saturation: saturation
-        )
+
+    /// Applies the exact same non-linear RGB math as `toFFmpegFilter(colorInfo:)` for preview parity.
+    func applying(to sourceImage: CIImage, colorInfo: VideoColorInfo? = nil) -> CIImage {
+        guard isModified else { return sourceImage }
+
+        let targetColorSpace = Self.nonLinearColorSpace(for: colorInfo)
+        // Operate in non-linear gamma-encoded RGB so brightness, contrast, and gamma match FFmpeg's lutrgb.
+        var image = sourceImage.matchedFromWorkingSpace(to: targetColorSpace) ?? sourceImage
+
+        if saturation != 1.0 || contrast != 1.0 || brightness != 0.0 {
+            let s = saturation
+            let c = contrast
+            let a = (1.0 - s) * 0.2126
+            let b = (1.0 - s) * 0.7152
+            let cCoeff = (1.0 - s) * 0.0722
+            let bias = 0.5 * (1.0 - c) + brightness
+
+            if let matrix = CIFilter(name: "CIColorMatrix") {
+                matrix.setValue(image, forKey: kCIInputImageKey)
+                matrix.setValue(CIVector(x: (a + s) * c, y: b * c, z: cCoeff * c, w: 0), forKey: "inputRVector")
+                matrix.setValue(CIVector(x: a * c, y: (b + s) * c, z: cCoeff * c, w: 0), forKey: "inputGVector")
+                matrix.setValue(CIVector(x: a * c, y: b * c, z: (cCoeff + s) * c, w: 0), forKey: "inputBVector")
+                matrix.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+                matrix.setValue(CIVector(x: bias, y: bias, z: bias, w: 0), forKey: "inputBiasVector")
+                if let output = matrix.outputImage {
+                    image = output
+                }
+            }
+
+            if let clamp = CIFilter(name: "CIColorClamp") {
+                clamp.setValue(image, forKey: kCIInputImageKey)
+                clamp.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputMinComponents")
+                clamp.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents")
+                if let output = clamp.outputImage {
+                    image = output
+                }
+            }
+        }
+
+        if gamma != 1.0, let gammaAdjust = CIFilter(name: "CIGammaAdjust") {
+            gammaAdjust.setValue(image, forKey: kCIInputImageKey)
+            gammaAdjust.setValue(gamma, forKey: "inputPower")
+            if let output = gammaAdjust.outputImage {
+                image = output
+            }
+        }
+
+        return image.matchedToWorkingSpace(from: targetColorSpace) ?? image
     }
-    
-    var ciGammaValue: Double {
-        return gamma  // Core Image y FFmpeg usan el mismo rango
+
+    private static func nonLinearColorSpace(for colorInfo: VideoColorInfo?) -> CGColorSpace {
+        let name: CFString
+        if colorInfo?.colorTrc == "iec61966-2-1" {
+            name = CGColorSpace.sRGB
+        } else if colorInfo?.validFFmpegPrimaries() == "bt2020", colorInfo?.isHDR == false {
+            name = CGColorSpace.itur_2020
+        } else {
+            name = CGColorSpace.itur_709
+        }
+        return CGColorSpace(name: name) ?? CGColorSpaceCreateDeviceRGB()
     }
 }

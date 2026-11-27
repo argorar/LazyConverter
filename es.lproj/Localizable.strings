@@ -78,7 +78,13 @@
 "status.conversion_error" = "Error en la conversión";
 "status.checking_updates" = "Verificando actualizaciones…";
 "status.tracking_crop" = "Rastreando área seleccionada…";
-"color.adjustments" = "Ajustes de color: El resultado puede ser diferente a la vista previa";
+"color.adjustments" = "Ajustes de color";
+"color.brightness" = "Brillo";
+"color.contrast" = "Contraste";
+"color.gamma" = "Gamma";
+"color.saturation" = "Saturación";
+"color.reset" = "Reiniciar ajustes de color";
+"color.hdr_note" = "Video HDR: el resultado 8-bit puede variar respecto a la vista previa";
 "reset" = "reinicializar";
 "crop.extraInfo" = "shift + feclas para mover";
 "queue.title" = "Cola de conversión";

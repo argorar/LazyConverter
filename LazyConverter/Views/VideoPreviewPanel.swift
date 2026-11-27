@@ -30,6 +30,8 @@ struct VideoPreviewPanel: View {
     @State private var isHoveringSeekSlider = false
     @State private var isPointerDragScrubbing = false
     @State private var fullscreenWindowController: FullscreenPlayerWindowController?
+    @State private var colorFilterGeneration: Int = 0
+    @State private var colorFilterWorkItem: DispatchWorkItem?
     private let playerControlButtonSize: CGFloat = 28
     private let trimJumpButtonWidth: CGFloat = 84
     private let trimJumpButtonHeight: CGFloat = 28
@@ -235,6 +237,8 @@ struct VideoPreviewPanel: View {
             installScrollMonitor()
         }
         .onDisappear {
+            colorFilterWorkItem?.cancel()
+            colorFilterWorkItem = nil
             stopLiveTimer()
             removePlayerObserver()
             removeKeyboardMonitor()
@@ -251,9 +255,11 @@ struct VideoPreviewPanel: View {
             syncMuteButtonState()
             removePlayerObserver()
             setupPlayerObserver()
+            applyVideoFilters()
         }
         .onChange(of: videoInfo?.duration) { _, _ in
             updateDuration(player)
+            applyVideoFilters()
         }
         .onChange(of: videoInfo?.hasAudio) { _, _ in
             syncMuteButtonState()
@@ -697,16 +703,24 @@ struct VideoPreviewPanel: View {
             counter += 1
         }
 
+        let snapshotColorFilter = viewModel.colorAdjustments.toFFmpegFilter(colorInfo: videoInfo?.colorInfo)
+
         Task.detached(priority: .userInitiated) {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: ffmpegPath)
-            process.arguments = [
+            var args = [
                 "-ss", String(format: "%.3f", seconds),
-                "-i", inputURL.path,
+                "-i", inputURL.path
+            ]
+            if let snapshotColorFilter {
+                args += ["-vf", snapshotColorFilter]
+            }
+            args += [
                 "-vframes", "1",
                 "-y",
                 destinationURL.path
             ]
+            process.arguments = args
             try? process.run()
             process.waitUntilExit()
 
@@ -861,63 +875,42 @@ struct VideoPreviewPanel: View {
     }
 
     private func applyVideoFilters() {
+        colorFilterWorkItem?.cancel()
+        colorFilterGeneration += 1
+        let generation = colorFilterGeneration
+
         guard let player = player,
             let playerItem = player.currentItem
         else { return }
 
         let adjustments = viewModel.colorAdjustments
+        let colorInfo = videoInfo?.colorInfo
 
-        // Solo aplicar si hay modificaciones
         if !adjustments.isModified {
             playerItem.videoComposition = nil
             return
         }
 
-        let asset = playerItem.asset
-        AVVideoComposition.videoComposition(
-            with: asset,
-            applyingCIFiltersWithHandler: { request in
-                var outputImage = request.sourceImage
+        let workItem = DispatchWorkItem { [weak playerItem] in
+            guard let playerItem, self.colorFilterGeneration == generation else { return }
 
-                let ciValues = adjustments.ciColorControlsValues
-
-                // 1. Color controls (brightness, contrast, saturation)
-                if let colorControls = CIFilter(name: "CIColorControls") {
-                    colorControls.setValue(outputImage, forKey: kCIInputImageKey)
-                    colorControls.setValue(ciValues.brightness, forKey: kCIInputBrightnessKey)
-                    colorControls.setValue(ciValues.contrast, forKey: kCIInputContrastKey)
-                    colorControls.setValue(ciValues.saturation, forKey: kCIInputSaturationKey)
-
-                    if let output = colorControls.outputImage {
-                        outputImage = output
-                    }
+            let asset = playerItem.asset
+            AVVideoComposition.videoComposition(
+                with: asset,
+                applyingCIFiltersWithHandler: { request in
+                    let outputImage = adjustments.applying(to: request.sourceImage, colorInfo: colorInfo)
+                    request.finish(with: outputImage, context: nil)
                 }
-
-                // 2. Gamma adjustment
-                if adjustments.gamma != 1.0 {
-                    if let gammaAdjust = CIFilter(name: "CIGammaAdjust") {
-                        gammaAdjust.setValue(outputImage, forKey: kCIInputImageKey)
-                        gammaAdjust.setValue(adjustments.ciGammaValue, forKey: "inputPower")
-
-                        if let output = gammaAdjust.outputImage {
-                            outputImage = output
-                        }
-                    }
-                }
-
-                request.finish(with: outputImage, context: nil)
-            }
-        ) { composition, error in
-            // Assign on main thread to be safe with KVO/UI interactions
-            DispatchQueue.main.async {
-                if let composition = composition {
+            ) { composition, _ in
+                DispatchQueue.main.async {
+                    guard self.colorFilterGeneration == generation else { return }
                     playerItem.videoComposition = composition
-                } else {
-                    // If composition failed, clear any previous composition
-                    playerItem.videoComposition = nil
                 }
             }
         }
+        colorFilterWorkItem = workItem
+        // Coalesce rapid slider drags to avoid rebuilding AVVideoComposition on every pixel.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: workItem)
     }
 }
 

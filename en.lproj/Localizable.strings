@@ -78,7 +78,13 @@
 "status.conversion_error" = "Conversion error";
 "status.checking_updates" = "Checking for updates…";
 "status.tracking_crop" = "Tracking selected area…";
-"color.adjustments" = "Color adjustments: May differ from live preview";
+"color.adjustments" = "Color adjustments";
+"color.brightness" = "Brightness";
+"color.contrast" = "Contrast";
+"color.gamma" = "Gamma";
+"color.saturation" = "Saturation";
+"color.reset" = "Reset color adjustments";
+"color.hdr_note" = "HDR video: 8-bit output may differ from preview";
 "reset" = "reset";
 "crop.extraInfo" = "shift + arrows to move";
 "queue.title" = "Conversion Queue";

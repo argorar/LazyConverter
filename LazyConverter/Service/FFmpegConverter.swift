@@ -594,7 +594,7 @@ class FFmpegConverter {
             videoFilters.append(denoiseFilter)
         }
 
-        if let colorFilter = request.colorAdjustments.toFFmpegFilter() {
+        if let colorFilter = request.colorAdjustments.toFFmpegFilter(colorInfo: request.videoInfo?.colorInfo) {
             videoFilters.append(colorFilter)
         }
         
