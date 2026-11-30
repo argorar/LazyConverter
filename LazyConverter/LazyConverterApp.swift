@@ -25,9 +25,39 @@ struct LazyConverterApp: App {
                 .environmentObject(themeManager)
                 .environmentObject(watermarkPreferencesManager)
                 .preferredColorScheme(themeManager.theme.colorScheme)
-                .frame(minWidth: 900, minHeight: 600)
+                .frame(minWidth: 950, minHeight: 850)
+                .background(WindowFrameAutosave(name: "LazyConverterMainWindow"))
         }
+        .defaultSize(width: 1100, height: 720)
         .windowStyle(.hiddenTitleBar)
+    }
+}
+
+private struct WindowFrameAutosave: NSViewRepresentable {
+    let name: String
+
+    func makeNSView(context: Context) -> NSView {
+        let view = AutosaveView()
+        view.autosaveName = name
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class AutosaveView: NSView {
+        var autosaveName = ""
+        private weak var configuredWindow: NSWindow?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, configuredWindow !== window else { return }
+            configuredWindow = window
+            let name = autosaveName
+            DispatchQueue.main.async {
+                window.setFrameUsingName(name)
+                window.setFrameAutosaveName(name)
+            }
+        }
     }
 }
 

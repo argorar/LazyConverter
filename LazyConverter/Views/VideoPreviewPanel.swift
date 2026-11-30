@@ -144,13 +144,20 @@ struct VideoPreviewPanel: View {
                         onEditingChanged: handleScrubbingChanged
                     )
                     .tint(.accentColor)
-                    .onHover { hovering in
-                        isHoveringSeekSlider = hovering
-                    }
                     .background {
                         GeometryReader { geo in
                             sliderBackground(geo: geo)
                         }
+                    }
+                    .overlay {
+                        GeometryReader { geo in
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .gesture(sliderDragGesture(geoWidth: geo.size.width))
+                        }
+                    }
+                    .onHover { hovering in
+                        isHoveringSeekSlider = hovering
                     }
 
                     Button(action: toggleMute) {
@@ -520,9 +527,6 @@ struct VideoPreviewPanel: View {
     @ViewBuilder
     private func sliderBackground(geo: GeometryProxy) -> some View {
         ZStack(alignment: .leading) {
-            Color.clear
-                .contentShape(Rectangle())
-            
             if duration > 0 && viewModel.trimSegments.count >= 2 {
                 ForEach(viewModel.trimSegments) { segment in
                     TrimSegmentRectView(
@@ -534,13 +538,11 @@ struct VideoPreviewPanel: View {
                 }
             }
         }
-        .gesture(sliderDragGesture(geoWidth: geo.size.width))
     }
 
     private func sliderDragGesture(geoWidth: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                guard isHoveringSeekSlider || isPointerDragScrubbing else { return }
                 if !isPointerDragScrubbing {
                     isPointerDragScrubbing = true
                     startScrubbingSession()

@@ -38,42 +38,49 @@ struct MainContentView: View {
                 Divider()
                     .padding(.vertical, 4)
                 
-                // Layout principal: Left (Video) | Right (Settings)
-                HStack(spacing: 24) {
-                    // PANEL IZQUIERDO: Video Preview o Drag & Drop con Scroll
-                    ScrollView {
-                        VideoPanel(viewModel: viewModel)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .frame(maxWidth: .infinity)
-                    
-                    Divider()
-                    
-                    // PANEL DERECHO: Configuraciones o previsualización de YouTube
-                    if let previewURL = viewModel.ytDlpPreviewURL {
-                        YouTubePreviewPanel(
-                            url: previewURL,
-                            title: lang.t("ytdlp.fragment.preview.title"),
-                            closeTitle: lang.t("error.log_close")
-                        ) {
-                            viewModel.ytDlpPreviewURL = nil
-                        }
+                // Layout principal: Merge View o Convertidor (Left Video | Right Settings + Bottom Controls)
+                if viewModel.showMergeWindow {
+                    MergeVideosView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 16)
+                } else {
+                    HStack(spacing: 24) {
+                        // PANEL IZQUIERDO: Video Preview o Drag & Drop con Scroll
                         ScrollView {
-                            SettingsPanel(viewModel: viewModel)
+                            VideoPanel(viewModel: viewModel)
                                 .frame(maxWidth: .infinity)
                         }
                         .frame(maxWidth: .infinity)
+                        
+                        Divider()
+                        
+                        // PANEL DERECHO: Configuraciones o previsualización de YouTube
+                        if let previewURL = viewModel.ytDlpPreviewURL {
+                            YouTubePreviewPanel(
+                                url: previewURL,
+                                title: lang.t("ytdlp.fragment.preview.title"),
+                                closeTitle: lang.t("error.log_close")
+                            ) {
+                                viewModel.ytDlpPreviewURL = nil
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            ScrollView {
+                                SettingsPanel(viewModel: viewModel)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
                     }
-                }
-                .padding(.horizontal, 24)
-                
-                Spacer()
-                BottomControlsPanel(viewModel: viewModel)
-                    .padding(.top, 24)
-                    .padding(.bottom, 24)
                     .padding(.horizontal, 24)
+                    
+                    Spacer()
+                    BottomControlsPanel(viewModel: viewModel)
+                        .padding(.top, 24)
+                        .padding(.bottom, 24)
+                        .padding(.horizontal, 24)
+                }
             }
             .padding(12)
             .onAppear {
@@ -93,10 +100,6 @@ struct MainContentView: View {
                     } message: {
                         Text(lang.t("update.message"))
                     }
-            .sheet(isPresented: $viewModel.showMergeWindow) {
-                MergeVideosView()
-                    .environmentObject(lang)
-            }
         }
     }
 }

@@ -414,9 +414,16 @@ struct VideoPanel: View {
     @MainActor
     private func analyzeSelectedVideo() async {
         guard let url = viewModel.selectedFileURL else {
+            player?.pause()
+            player = nil
             videoInfo = nil
             viewModel.videoInfo = nil
             return
+        }
+
+        if player == nil || (player?.currentItem?.asset as? AVURLAsset)?.url != url {
+            player?.pause()
+            player = AVPlayer(url: url)
         }
         
         isAnalyzing = true

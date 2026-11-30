@@ -41,14 +41,16 @@ struct HeaderView: View {
                         .padding(.trailing, 6)
                     }
                     
-                    Button(lang.t("merge.open_button")) {
-                        viewModel.showMergeWindow = true
+                    Button(viewModel.showMergeWindow ? lang.t("header.converter") : lang.t("merge.open_button")) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            viewModel.showMergeWindow.toggle()
+                        }
                     }
                     .font(.system(size: 12, weight: .semibold, design: .default))
-                    .foregroundColor(.primary)
+                    .foregroundColor(viewModel.showMergeWindow ? .accentColor : .primary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(Color(nsColor: .separatorColor))
+                    .background(viewModel.showMergeWindow ? Color.accentColor.opacity(0.15) : Color(nsColor: .separatorColor))
                     .cornerRadius(6)
                     .buttonStyle(.plain)
                     .padding(.trailing, 6)

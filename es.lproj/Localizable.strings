@@ -172,7 +172,7 @@
 "super_compression.gpu.title" = "Usar Aceleración GPU";
 "merge.title" = "Unir Videos";
 "merge.open_button" = "Unir";
-"merge.list_title" = "Videos para unir";
+"header.converter" = "Converter";
 "merge.empty_state" = "Agrega videos para unirlos en uno solo";
 "merge.add_button" = "Agregar Videos";
 "merge.start_button" = "Unir";
@@ -184,6 +184,7 @@
 "merge.music_optional" = "Música de fondo";
 "merge.add_music_button" = "Agregar Música";
 "merge.preview_empty" = "Selecciona un video para previsualizar";
+"merge.original_res" = "Original";
 "denoise.title" = "Reducción de Ruido";
 "denoise.subtle" = "Sutil";
 "denoise.medium" = "Medio";
