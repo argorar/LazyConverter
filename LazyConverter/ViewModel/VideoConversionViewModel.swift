@@ -142,6 +142,9 @@ class VideoConversionViewModel: NSObject, ObservableObject {
             if cropDynamicEnabled {
                 ensureStartDynamicKeyframe()
             }
+            if colorAdjustments.regionEnabled && colorAdjustments.regionDynamicEnabled {
+                ensureStartColorRegionDynamicKeyframe()
+            }
             if dynamicSpeedEnabled {
                 ensureDynamicSpeedBoundaryPoints()
             }
@@ -151,7 +154,67 @@ class VideoConversionViewModel: NSObject, ObservableObject {
     @Published var showUpdateDialog = false
     @Published var latestDownloadURL: String? = nil
     @Published var hasUpdateAvailable = false
-    @Published var colorAdjustments = ColorAdjustments.default
+    @Published var colorAdjustments = ColorAdjustments.default {
+        didSet {
+            if oldValue.regionEnabled && !colorAdjustments.regionEnabled {
+                colorRegionTrackerEnabled = false
+                if colorAdjustments.regionDynamicEnabled {
+                    colorAdjustments.regionDynamicEnabled = false
+                }
+            }
+            if oldValue.regionDynamicEnabled != colorAdjustments.regionDynamicEnabled {
+                if !colorAdjustments.regionDynamicEnabled {
+                    colorRegionDynamicKeyframes.removeAll()
+                    colorRegionStartFrameIndex = nil
+                    colorRegionAutoEndFrameIndex = nil
+                    colorRegionTrackerEnabled = false
+                    hasTrackedColorRegion = false
+                    colorRegionLockedAspectRatio = nil
+                    if !colorAdjustments.regionDynamicKeyframes.isEmpty {
+                        colorAdjustments.regionDynamicKeyframes = []
+                    }
+                } else {
+                    captureDynamicColorRegionAspectRatioIfNeeded()
+                    ensureStartColorRegionDynamicKeyframe()
+                }
+            }
+        }
+    }
+    @Published var isColorRegionOverlayVisible: Bool = true
+    @Published var colorRegionTrackerEnabled: Bool = false {
+        didSet {
+            if colorRegionTrackerEnabled {
+                colorAdjustments.regionDynamicEnabled = true
+            } else {
+                hasTrackedColorRegion = false
+                if isTrackingColorRegion {
+                    activeColorRegionTrackerJobID = nil
+                    isTrackingColorRegion = false
+                }
+            }
+        }
+    }
+    @Published var isTrackingColorRegion: Bool = false
+    @Published var hasTrackedColorRegion: Bool = false
+    @Published var isDraggingColorRegion: Bool = false
+    @Published private(set) var colorRegionDynamicKeyframes: [Int: CropDynamicKeyframe] = [:] {
+        didSet {
+            let sorted = colorRegionDynamicKeyframes.values.sorted { $0.time < $1.time }
+            if colorAdjustments.regionDynamicKeyframes != sorted {
+                colorAdjustments.regionDynamicKeyframes = sorted
+            }
+        }
+    }
+    @Published private(set) var colorRegionLockedAspectRatio: CGFloat?
+    @Published var colorRegionTrackerPivot: CGPoint = CropTrackerTarget.defaultPivot {
+        didSet { hasTrackedColorRegion = false }
+    }
+    @Published var colorRegionTrackerScale: CGFloat = CropTrackerTarget.defaultScale {
+        didSet { hasTrackedColorRegion = false }
+    }
+    private var colorRegionStartFrameIndex: Int?
+    private var colorRegionAutoEndFrameIndex: Int?
+    private var activeColorRegionTrackerJobID: UUID?
     @Published var queueManager = QueueManager()
     @Published var showQueueWindow = false
     @Published var showMergeWindow = false
@@ -244,6 +307,17 @@ class VideoConversionViewModel: NSObject, ObservableObject {
     
     func resetColorAdjustments() {
         colorAdjustments = .default
+        isColorRegionOverlayVisible = true
+        colorRegionTrackerEnabled = false
+        hasTrackedColorRegion = false
+        isTrackingColorRegion = false
+        activeColorRegionTrackerJobID = nil
+        colorRegionDynamicKeyframes.removeAll()
+        colorRegionStartFrameIndex = nil
+        colorRegionAutoEndFrameIndex = nil
+        colorRegionLockedAspectRatio = nil
+        colorRegionTrackerPivot = CropTrackerTarget.defaultPivot
+        colorRegionTrackerScale = CropTrackerTarget.defaultScale
     }
 
     func resetWatermark() {
@@ -335,6 +409,14 @@ class VideoConversionViewModel: NSObject, ObservableObject {
         isTrackingCrop = false
         hasTrackedCrop = false
         activeTrackerJobID = nil
+        colorRegionTrackerPivot = CropTrackerTarget.defaultPivot
+        colorRegionTrackerScale = CropTrackerTarget.defaultScale
+        colorRegionDynamicKeyframes.removeAll()
+        colorRegionStartFrameIndex = nil
+        colorRegionAutoEndFrameIndex = nil
+        isTrackingColorRegion = false
+        hasTrackedColorRegion = false
+        activeColorRegionTrackerJobID = nil
         watermarkConfig = .default
     }
     
@@ -585,16 +667,25 @@ class VideoConversionViewModel: NSObject, ObservableObject {
 
     func recordDynamicCrop(at time: Double, frameRate: Double?, cropRect: CGRect) {
         guard cropDynamicEnabled else { return }
-        
+        recordDynamicKeyframe(at: time, frameRate: frameRate, rect: cropRect, into: &cropDynamicKeyframes)
+    }
+
+    func recordDynamicColorRegion(at time: Double, frameRate: Double?, rect: CGRect) {
+        guard colorAdjustments.regionEnabled, colorAdjustments.regionDynamicEnabled else { return }
+        recordDynamicKeyframe(at: time, frameRate: frameRate, rect: rect, into: &colorRegionDynamicKeyframes)
+    }
+
+    private func recordDynamicKeyframe(
+        at time: Double,
+        frameRate: Double?,
+        rect: CGRect,
+        into keyframes: inout [Int: CropDynamicKeyframe]
+    ) {
         let resolvedFrameRate = max(1.0, frameRate ?? videoInfo?.frameRate ?? 30.0)
         let boundaryTolerance = 0.5 / resolvedFrameRate
-        
         var capturedTime = max(0, time)
-        
+
         if !trimSegments.isEmpty {
-            let fallbackEnd = max(capturedTime, videoInfo?.duration ?? capturedTime)
-            
-            // Allow crop if the time falls inside of ANY segment
             var isInsideAny = false
             for seg in trimSegments {
                 let lowerBound = seg.start
@@ -607,84 +698,99 @@ class VideoConversionViewModel: NSObject, ObservableObject {
             }
             if !isInsideAny { return }
         }
-        
+
         let frameIndex = max(0, Int(round(capturedTime * resolvedFrameRate)))
-        let targetFrameIndex: Int
-        if let existingFrameIndex = nearestDynamicKeyframe(to: frameIndex, toleranceFrames: 1) {
-            targetFrameIndex = existingFrameIndex
-        } else {
-            targetFrameIndex = frameIndex
-        }
-        
-        let storedTime: Double
-        if let existing = cropDynamicKeyframes[targetFrameIndex] {
-            storedTime = existing.time
-        } else {
-            storedTime = capturedTime
-        }
+        let targetFrameIndex = nearestDynamicKeyframe(to: frameIndex, toleranceFrames: 1, in: keyframes) ?? frameIndex
+        let storedTime = keyframes[targetFrameIndex]?.time ?? capturedTime
 
-        guard let cropValue = cropString(from: cropRect) else { return }
-        cropDynamicKeyframes[targetFrameIndex] = CropDynamicKeyframe(
-            time: storedTime,
-            crop: cropValue
-        )
-
+        guard let cropValue = cropString(from: rect) else { return }
+        keyframes[targetFrameIndex] = CropDynamicKeyframe(time: storedTime, crop: cropValue)
     }
 
-    private func nearestDynamicKeyframe(to frameIndex: Int, toleranceFrames: Int) -> Int? {
-        guard !cropDynamicKeyframes.isEmpty else { return nil }
-        
+    private func nearestDynamicKeyframe(
+        to frameIndex: Int,
+        toleranceFrames: Int,
+        in keyframes: [Int: CropDynamicKeyframe]
+    ) -> Int? {
+        guard !keyframes.isEmpty else { return nil }
         var bestIndex: Int?
         var bestDistance = Int.max
-        
-        for existingIndex in cropDynamicKeyframes.keys {
+        for existingIndex in keyframes.keys {
             let distance = abs(existingIndex - frameIndex)
             if distance < bestDistance {
                 bestDistance = distance
                 bestIndex = existingIndex
             }
         }
-        
         guard let bestIndex, bestDistance <= toleranceFrames else { return nil }
         return bestIndex
     }
 
     private func ensureStartDynamicKeyframe() {
         guard cropDynamicEnabled else { return }
+        ensureStartKeyframe(rect: cropRect, keyframes: &cropDynamicKeyframes, startFrameIndex: &dynamicStartFrameIndex)
+    }
 
+    private func ensureStartColorRegionDynamicKeyframe() {
+        guard colorAdjustments.regionEnabled, colorAdjustments.regionDynamicEnabled else { return }
+        ensureStartKeyframe(
+            rect: colorAdjustments.regionRect,
+            keyframes: &colorRegionDynamicKeyframes,
+            startFrameIndex: &colorRegionStartFrameIndex
+        )
+    }
+
+    private func ensureStartKeyframe(
+        rect: CGRect,
+        keyframes: inout [Int: CropDynamicKeyframe],
+        startFrameIndex: inout Int?
+    ) {
         let fps = max(1.0, videoInfo?.frameRate ?? 30.0)
-        let bounds = resolvedDynamicBoundsTimes()
-        let startTime = bounds.start
+        let startTime = resolvedDynamicBoundsTimes().start
         let startFrame = max(0, Int(round(startTime * fps)))
 
-        if let previousStartFrame = dynamicStartFrameIndex, previousStartFrame != startFrame {
-            cropDynamicKeyframes.removeValue(forKey: previousStartFrame)
+        if let previousStartFrame = startFrameIndex, previousStartFrame != startFrame {
+            keyframes.removeValue(forKey: previousStartFrame)
         }
 
-        upsertBoundaryDynamicKeyframe(frameIndex: startFrame, time: startTime)
-        dynamicStartFrameIndex = startFrame
-
+        if let existing = keyframes[startFrame] {
+            keyframes[startFrame] = CropDynamicKeyframe(time: startTime, crop: existing.crop)
+        } else if let cropValue = cropString(from: rect) {
+            keyframes[startFrame] = CropDynamicKeyframe(time: startTime, crop: cropValue)
+        }
+        startFrameIndex = startFrame
     }
 
     private func ensureEndDynamicKeyframeForConversion() {
         guard cropDynamicEnabled else { return }
+        ensureEndKeyframe(rect: cropRect, keyframes: &cropDynamicKeyframes, endFrameIndex: &dynamicAutoEndFrameIndex)
+    }
 
+    private func ensureEndColorRegionDynamicKeyframeForConversion() {
+        guard colorAdjustments.regionEnabled, colorAdjustments.regionDynamicEnabled else { return }
+        ensureEndKeyframe(
+            rect: colorAdjustments.regionRect,
+            keyframes: &colorRegionDynamicKeyframes,
+            endFrameIndex: &colorRegionAutoEndFrameIndex
+        )
+    }
+
+    private func ensureEndKeyframe(
+        rect: CGRect,
+        keyframes: inout [Int: CropDynamicKeyframe],
+        endFrameIndex: inout Int?
+    ) {
         let fps = max(1.0, videoInfo?.frameRate ?? 30.0)
-        let bounds = resolvedDynamicBoundsTimes()
-        let endTime = bounds.end
+        let endTime = resolvedDynamicBoundsTimes().end
         let endFrame = max(0, Int(round(endTime * fps)))
 
-        if let previousEndFrame = dynamicAutoEndFrameIndex, previousEndFrame != endFrame {
-            cropDynamicKeyframes.removeValue(forKey: previousEndFrame)
+        if let previousEndFrame = endFrameIndex, previousEndFrame != endFrame {
+            keyframes.removeValue(forKey: previousEndFrame)
         }
 
-        guard let cropValue = cropString(from: cropRect) else { return }
-        cropDynamicKeyframes[endFrame] = CropDynamicKeyframe(
-            time: endTime,
-            crop: cropValue
-        )
-        dynamicAutoEndFrameIndex = endFrame
-
+        guard let cropValue = cropString(from: rect) else { return }
+        keyframes[endFrame] = CropDynamicKeyframe(time: endTime, crop: cropValue)
+        endFrameIndex = endFrame
     }
 
     private func resolvedDynamicBoundsTimes() -> (start: Double, end: Double) {
@@ -697,22 +803,6 @@ class VideoConversionViewModel: NSObject, ObservableObject {
 
         return (start: min(rawStart, rawEnd), end: max(rawStart, rawEnd))
     }
-    
-    private func upsertBoundaryDynamicKeyframe(frameIndex: Int, time: Double) {
-        if let existing = cropDynamicKeyframes[frameIndex] {
-            cropDynamicKeyframes[frameIndex] = CropDynamicKeyframe(
-                time: time,
-                crop: existing.crop
-            )
-            return
-        }
-
-        guard let cropValue = cropString(from: cropRect) else { return }
-        cropDynamicKeyframes[frameIndex] = CropDynamicKeyframe(
-            time: time,
-            crop: cropValue
-        )
-    }
 
     private func captureDynamicCropAspectRatioIfNeeded() {
         let width = max(0.0001, cropRect.width)
@@ -720,83 +810,38 @@ class VideoConversionViewModel: NSObject, ObservableObject {
         cropDynamicLockedAspectRatio = width / height
     }
 
+    private func captureDynamicColorRegionAspectRatioIfNeeded() {
+        let width = max(0.0001, colorAdjustments.regionRect.width)
+        let height = max(0.0001, colorAdjustments.regionRect.height)
+        colorRegionLockedAspectRatio = width / height
+    }
+
     /// Interpolates `cropRect` from `cropDynamicKeyframes` at the given time.
-    /// Uses easeInOutSine (<=4 keyframes) or linear (>4 keyframes), matching
-    /// the easing strategy used by `CropDynamicKeyframe.buildDynamicCropFilter`.
     func updateCropRectFromDynamicKeyframes(at time: Double) {
-        guard cropDynamicEnabled, !isDraggingCrop else { return }
-        let sorted = cropDynamicKeyframes.values.sorted { $0.time < $1.time }
-        guard !sorted.isEmpty else { return }
-        guard let videoSize = videoInfo?.videoSize,
-              abs(videoSize.width) > 0, abs(videoSize.height) > 0 else { return }
+        guard cropDynamicEnabled, !isDraggingCrop,
+              let videoSize = videoInfo?.videoSize,
+              let rect = CropDynamicKeyframe.interpolateNormalizedRect(
+                  from: Array(cropDynamicKeyframes.values),
+                  at: time,
+                  videoSize: videoSize
+              ),
+              cropRect != rect else { return }
+        cropRect = rect
+    }
 
-        let totalW = Double(max(1, abs(videoSize.width)))
-        let totalH = Double(max(1, abs(videoSize.height)))
-
-        func parse(_ crop: String) -> (x: Double, y: Double, w: Double, h: Double)? {
-            let parts = crop.split(separator: ":")
-            guard parts.count == 4,
-                  let x = Double(parts[0]), let y = Double(parts[1]),
-                  let w = Double(parts[2]), let h = Double(parts[3]) else { return nil }
-            return (x, y, w, h)
-        }
-
-        if sorted.count == 1 {
-            guard let a = parse(sorted[0].crop) else { return }
-            let rect = clampNormalizedRect(CGRect(
-                x: a.x / totalW,
-                y: a.y / totalH,
-                width: a.w / totalW,
-                height: a.h / totalH
-            ))
-            if cropRect != rect {
-                cropRect = rect
-            }
-            return
-        }
-
-        // Find the two bracketing keyframes
-        var before = sorted[0]
-        var after = sorted[sorted.count - 1]
-        for kf in sorted {
-            if kf.time <= time { before = kf }
-        }
-        for kf in sorted.reversed() {
-            if kf.time >= time { after = kf }
-        }
-
-        guard let a = parse(before.crop), let b = parse(after.crop) else { return }
-
-        let t: Double
-        if before.time >= after.time {
-            t = 0
-        } else {
-            t = min(max((time - before.time) / (after.time - before.time), 0), 1)
-        }
-
-        // Matches CropDynamicKeyframe.buildDynamicCropFilter easing
-        let ease: Double
-        if sorted.count > 4 {
-            ease = t
-        } else {
-            ease = 0.5 * (1.0 - cos(t * .pi))
-        }
-
-        let px = a.x + (b.x - a.x) * ease
-        let py = a.y + (b.y - a.y) * ease
-        let pw = a.w + (b.w - a.w) * ease
-        let ph = a.h + (b.h - a.h) * ease
-
-        let newRect = CGRect(
-            x: px / totalW,
-            y: py / totalH,
-            width: pw / totalW,
-            height: ph / totalH
-        )
-        let clamped = clampNormalizedRect(newRect)
-        if cropRect != clamped {
-            cropRect = clamped
-        }
+    /// Interpolates `colorAdjustments.regionRect` from `colorRegionDynamicKeyframes` at the given time.
+    func updateColorRegionRectFromDynamicKeyframes(at time: Double) {
+        guard colorAdjustments.regionEnabled,
+              colorAdjustments.regionDynamicEnabled,
+              !isDraggingColorRegion,
+              let videoSize = videoInfo?.videoSize,
+              let rect = CropDynamicKeyframe.interpolateNormalizedRect(
+                  from: Array(colorRegionDynamicKeyframes.values),
+                  at: time,
+                  videoSize: videoSize
+              ),
+              colorAdjustments.regionRect != rect else { return }
+        colorAdjustments.regionRect = rect
     }
 
     private func cropString(from normalizedRect: CGRect) -> String? {
@@ -1027,6 +1072,11 @@ class VideoConversionViewModel: NSObject, ObservableObject {
         storedOutputDirectory = outputDirectory.rawValue
     }
     
+    private enum RegionTrackingTarget {
+        case crop
+        case colorRegion
+    }
+
     func startConversion() {
         guard let inputURL = selectedFileURL else {
             errorMessage = lang?.t("error.no_file_selected") ?? "No file selected"
@@ -1035,8 +1085,14 @@ class VideoConversionViewModel: NSObject, ObservableObject {
 
         prepareConversionState()
 
-        if cropEnabled && cropTrackerEnabled && !hasTrackedCrop {
-            runTrackerAndConvert(inputURL: inputURL)
+        let needsCropTrack = cropEnabled && cropTrackerEnabled && !hasTrackedCrop
+        let needsColorTrack = colorAdjustments.regionEnabled && colorRegionTrackerEnabled && !hasTrackedColorRegion
+        if needsCropTrack || needsColorTrack {
+            runPendingTrackersAndConvert(
+                inputURL: inputURL,
+                trackCrop: needsCropTrack,
+                trackColorRegion: needsColorTrack
+            )
             return
         }
 
@@ -1045,20 +1101,39 @@ class VideoConversionViewModel: NSObject, ObservableObject {
 
     /// Runs crop tracker calculation ahead of conversion so the user can preview the result.
     func calculateCropTracking() {
+        calculateTracking(for: .crop)
+    }
+
+    /// Runs color region tracker calculation ahead of conversion so the user can preview the result.
+    func calculateColorRegionTracking() {
+        calculateTracking(for: .colorRegion)
+    }
+
+    private func calculateTracking(for target: RegionTrackingTarget) {
         guard let inputURL = selectedFileURL else {
             errorMessage = lang?.t("error.no_file_selected") ?? "No file selected"
             return
         }
-        guard !isTrackingCrop else { return }
 
-        isTrackingCrop = true
+        switch target {
+        case .crop:
+            guard !isTrackingCrop else { return }
+            isTrackingCrop = true
+        case .colorRegion:
+            guard !isTrackingColorRegion else { return }
+            isTrackingColorRegion = true
+        }
+
         statusMessage = lang?.t("status.tracking_crop") ?? "Tracking selected area..."
         let jobID = UUID()
-        activeTrackerJobID = jobID
+        switch target {
+        case .crop: activeTrackerJobID = jobID
+        case .colorRegion: activeColorRegionTrackerJobID = jobID
+        }
 
-        let initialRect = cropRect
-        let trackerPivot = cropTrackerPivot
-        let trackerScale = cropTrackerScale
+        let initialRect = target == .crop ? cropRect : colorAdjustments.regionRect
+        let trackerPivot = target == .crop ? cropTrackerPivot : colorRegionTrackerPivot
+        let trackerScale = target == .crop ? cropTrackerScale : colorRegionTrackerScale
         let trimStartValue = trimSegments.map { $0.start }.min()
         let trimEndValue = trimSegments.map { $0.end }.max()
         let info = videoInfo
@@ -1077,26 +1152,19 @@ class VideoConversionViewModel: NSObject, ObservableObject {
 
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    guard self.activeTrackerJobID == jobID else { return }
-                    self.activeTrackerJobID = nil
-                    self.isTrackingCrop = false
-                    self.hasTrackedCrop = true
-                    self.cropDynamicEnabled = true
-                    self.applyTrackedKeyframes(trackedKeyframes)
-                    self.updateCropRectFromDynamicKeyframes(at: self.liveCurrentTime)
+                    let currentJobID = target == .crop ? self.activeTrackerJobID : self.activeColorRegionTrackerJobID
+                    guard currentJobID == jobID else { return }
+
+                    self.applyTrackedResult(trackedKeyframes, for: target)
                     let format = self.lang?.t("crop.tracked_success") ?? "✓ %d frames tracked"
                     self.statusMessage = String(format: format, trackedKeyframes.count)
                 }
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    guard self.activeTrackerJobID == jobID else { return }
-                    self.activeTrackerJobID = nil
-                    self.isTrackingCrop = false
-                    self.hasTrackedCrop = false
-                    self.statusMessage = self.lang?.t("status.conversion_error") ?? "Conversion error"
-                    self.errorMessage = self.lang?.t("error.tracker_failed") ?? "Unable to track selected area"
-                    self.errorLog = error.localizedDescription
+                    let currentJobID = target == .crop ? self.activeTrackerJobID : self.activeColorRegionTrackerJobID
+                    guard currentJobID == jobID else { return }
+                    self.handleTrackerFailure(error, for: target, cancelConversion: false)
                 }
             }
         }
@@ -1106,6 +1174,13 @@ class VideoConversionViewModel: NSObject, ObservableObject {
         guard isTrackingCrop else { return }
         activeTrackerJobID = nil
         isTrackingCrop = false
+        statusMessage = lang?.t("status.tracking_cancelled") ?? "Tracking cancelled"
+    }
+
+    func cancelColorRegionTracking() {
+        guard isTrackingColorRegion else { return }
+        activeColorRegionTrackerJobID = nil
+        isTrackingColorRegion = false
         statusMessage = lang?.t("status.tracking_cancelled") ?? "Tracking cancelled"
     }
 
@@ -1123,63 +1198,142 @@ class VideoConversionViewModel: NSObject, ObservableObject {
         errorLog = nil
     }
 
-    private func runTrackerAndConvert(inputURL: URL) {
-        isTrackingCrop = true
+    private func runPendingTrackersAndConvert(inputURL: URL, trackCrop: Bool, trackColorRegion: Bool) {
         statusMessage = lang?.t("status.tracking_crop") ?? "Tracking selected area..."
-        let jobID = UUID()
-        activeTrackerJobID = jobID
-
-        let initialRect = cropRect
-        let trackerPivot = cropTrackerPivot
-        let trackerScale = cropTrackerScale
         let trimStartValue = trimSegments.map { $0.start }.min()
         let trimEndValue = trimSegments.map { $0.end }.max()
         let info = videoInfo
 
+        let cropJobID = trackCrop ? UUID() : nil
+        let colorJobID = trackColorRegion ? UUID() : nil
+        if let cropJobID {
+            isTrackingCrop = true
+            activeTrackerJobID = cropJobID
+        }
+        if let colorJobID {
+            isTrackingColorRegion = true
+            activeColorRegionTrackerJobID = colorJobID
+        }
+
+        let cropParams = (rect: cropRect, pivot: cropTrackerPivot, scale: cropTrackerScale)
+        let colorParams = (rect: colorAdjustments.regionRect, pivot: colorRegionTrackerPivot, scale: colorRegionTrackerScale)
+
         Task(priority: .userInitiated) { [weak self] in
             do {
-                let trackedKeyframes = try await CropTrackerService.track(
-                    inputURL: inputURL,
-                    initialCropRect: initialRect,
-                    trackerPivot: trackerPivot,
-                    trackerScale: trackerScale,
-                    trimStart: trimStartValue,
-                    trimEnd: trimEndValue,
-                    videoInfo: info
-                )
+                if trackCrop, let cropJobID {
+                    let tracked = try await CropTrackerService.track(
+                        inputURL: inputURL,
+                        initialCropRect: cropParams.rect,
+                        trackerPivot: cropParams.pivot,
+                        trackerScale: cropParams.scale,
+                        trimStart: trimStartValue,
+                        trimEnd: trimEndValue,
+                        videoInfo: info
+                    )
+                    try await MainActor.run {
+                        guard let self, self.activeTrackerJobID == cropJobID, self.isProcessing else {
+                            throw CancellationError()
+                        }
+                        self.applyTrackedResult(tracked, for: .crop)
+                    }
+                }
+
+                if trackColorRegion, let colorJobID {
+                    let tracked = try await CropTrackerService.track(
+                        inputURL: inputURL,
+                        initialCropRect: colorParams.rect,
+                        trackerPivot: colorParams.pivot,
+                        trackerScale: colorParams.scale,
+                        trimStart: trimStartValue,
+                        trimEnd: trimEndValue,
+                        videoInfo: info
+                    )
+                    try await MainActor.run {
+                        guard let self, self.activeColorRegionTrackerJobID == colorJobID, self.isProcessing else {
+                            throw CancellationError()
+                        }
+                        self.applyTrackedResult(tracked, for: .colorRegion)
+                    }
+                }
 
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    guard self.activeTrackerJobID == jobID, self.isProcessing else { return }
-                    self.activeTrackerJobID = nil
-                    self.isTrackingCrop = false
-                    self.hasTrackedCrop = true
-                    self.cropDynamicEnabled = true
-                    self.applyTrackedKeyframes(trackedKeyframes)
+                    guard let self, self.isProcessing else { return }
                     self.continueConversion(using: inputURL)
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    guard self.activeTrackerJobID == jobID else { return }
-                    self.activeTrackerJobID = nil
-                    self.isTrackingCrop = false
-                    self.hasTrackedCrop = false
-                    self.isProcessing = false
-                    self.statusMessage = self.lang?.t("status.conversion_error") ?? "Conversion error"
-                    self.errorMessage = self.lang?.t("error.tracker_failed") ?? "Unable to track selected area"
-                    self.errorLog = error.localizedDescription
+                    if trackCrop { self.handleTrackerFailure(error, for: .crop, cancelConversion: true) }
+                    if trackColorRegion { self.handleTrackerFailure(error, for: .colorRegion, cancelConversion: true) }
                 }
             }
         }
     }
 
+    private func applyTrackedResult(_ trackedKeyframes: [CropDynamicKeyframe], for target: RegionTrackingTarget) {
+        let fps = max(1.0, videoInfo?.frameRate ?? 30.0)
+        var mapped: [Int: CropDynamicKeyframe] = [:]
+        for keyframe in trackedKeyframes {
+            let index = max(0, Int(round(keyframe.time * fps)))
+            mapped[index] = keyframe
+        }
+
+        switch target {
+        case .crop:
+            activeTrackerJobID = nil
+            isTrackingCrop = false
+            hasTrackedCrop = true
+            cropDynamicEnabled = true
+            cropDynamicKeyframes = mapped
+            dynamicStartFrameIndex = mapped.keys.min()
+            dynamicAutoEndFrameIndex = mapped.keys.max()
+            updateCropRectFromDynamicKeyframes(at: liveCurrentTime)
+        case .colorRegion:
+            activeColorRegionTrackerJobID = nil
+            isTrackingColorRegion = false
+            hasTrackedColorRegion = true
+            colorAdjustments.regionDynamicEnabled = true
+            colorRegionDynamicKeyframes = mapped
+            colorRegionStartFrameIndex = mapped.keys.min()
+            colorRegionAutoEndFrameIndex = mapped.keys.max()
+            updateColorRegionRectFromDynamicKeyframes(at: liveCurrentTime)
+        }
+    }
+
+    private func handleTrackerFailure(_ error: Error, for target: RegionTrackingTarget, cancelConversion: Bool) {
+        switch target {
+        case .crop:
+            activeTrackerJobID = nil
+            isTrackingCrop = false
+            hasTrackedCrop = false
+        case .colorRegion:
+            activeColorRegionTrackerJobID = nil
+            isTrackingColorRegion = false
+            hasTrackedColorRegion = false
+        }
+        if cancelConversion {
+            isProcessing = false
+        }
+        statusMessage = lang?.t("status.conversion_error") ?? "Conversion error"
+        errorMessage = lang?.t("error.tracker_failed") ?? "Unable to track selected area"
+        errorLog = error.localizedDescription
+    }
+
     private func continueConversion(using inputURL: URL) {
         activeTrackerJobID = nil
+        activeColorRegionTrackerJobID = nil
 
         if cropDynamicEnabled && (!cropTrackerEnabled || cropDynamicKeyframes.isEmpty) {
             ensureStartDynamicKeyframe()
             ensureEndDynamicKeyframeForConversion()
+        }
+        if colorAdjustments.regionEnabled && colorAdjustments.regionDynamicEnabled
+            && (!colorRegionTrackerEnabled || colorRegionDynamicKeyframes.isEmpty)
+        {
+            ensureStartColorRegionDynamicKeyframe()
+            ensureEndColorRegionDynamicKeyframeForConversion()
         }
         if dynamicSpeedEnabled {
             ensureDynamicSpeedBoundaryPoints()
@@ -1238,26 +1392,14 @@ class VideoConversionViewModel: NSObject, ObservableObject {
         FFmpegConverter.shared.convert(request)
     }
 
-    private func applyTrackedKeyframes(_ keyframes: [CropDynamicKeyframe]) {
-        let fps = max(1.0, videoInfo?.frameRate ?? 30.0)
-        var mapped: [Int: CropDynamicKeyframe] = [:]
-
-        for keyframe in keyframes {
-            let index = max(0, Int(round(keyframe.time * fps)))
-            mapped[index] = keyframe
-        }
-
-        cropDynamicKeyframes = mapped
-        dynamicStartFrameIndex = mapped.keys.min()
-        dynamicAutoEndFrameIndex = mapped.keys.max()
-    }
-
     
     func stopConversion() {
         FFmpegConverter.shared.cancel()
         isProcessing = false
         isTrackingCrop = false
+        isTrackingColorRegion = false
         activeTrackerJobID = nil
+        activeColorRegionTrackerJobID = nil
         statusMessage = lang?.t("status.conversion_cancelled") ?? "Conversion cancelled"
     }
 
@@ -1271,6 +1413,7 @@ class VideoConversionViewModel: NSObject, ObservableObject {
         case .success(let outputURL):
             isProcessing = false
             isTrackingCrop = false
+            isTrackingColorRegion = false
             progress = 100
             statusMessage = lang?.t("status.conversion_completed") ?? "Conversion completed"
             
@@ -1292,6 +1435,7 @@ class VideoConversionViewModel: NSObject, ObservableObject {
         case .failure(let error):
             isProcessing = false
             isTrackingCrop = false
+            isTrackingColorRegion = false
             errorMessage = error.errorDescription
             errorLog = FFmpegConverter.shared.lastErrorLog
             statusMessage = lang?.t("status.conversion_error") ?? "Conversion error"

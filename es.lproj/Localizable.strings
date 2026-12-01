@@ -84,6 +84,8 @@
 "color.gamma" = "Gamma";
 "color.saturation" = "Saturación";
 "color.reset" = "Reiniciar ajustes de color";
+"color.region_enable" = "Solo en un área";
+"color.region_toggle_overlay" = "Mostrar u ocultar área";
 "color.hdr_note" = "Video HDR: el resultado 8-bit puede variar respecto a la vista previa";
 "reset" = "reinicializar";
 "crop.extraInfo" = "shift + feclas para mover";

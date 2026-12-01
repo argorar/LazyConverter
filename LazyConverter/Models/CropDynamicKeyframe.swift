@@ -6,10 +6,21 @@
 //
 
 import Foundation
+import CoreGraphics
 
-struct CropDynamicKeyframe: Equatable {
+struct CropDynamicKeyframe: Codable, Equatable {
     let time: Double
     let crop: String
+}
+
+struct DynamicCropExpressions {
+    let clipDuration: Double
+    let firstCrop: (x: Double, y: Double, w: Double, h: Double)
+    let hasVariableSize: Bool
+    let xExpr: String
+    let yExpr: String
+    let wExpr: String?
+    let hExpr: String?
 }
 
 extension CropDynamicKeyframe {
@@ -20,31 +31,52 @@ extension CropDynamicKeyframe {
         trimEnd: Double?,
         setptsFilter: String
     ) -> String? {
+        guard let exprs = buildEasingExpressions(
+            keyframes: keyframes,
+            sourceDuration: sourceDuration,
+            trimStart: trimStart,
+            trimEnd: trimEnd,
+            timeVariable: "t"
+        ) else {
+            return nil
+        }
+
+        let firstCrop = exprs.firstCrop
+        if !exprs.hasVariableSize {
+            return
+                "trim=0:\(dot(exprs.clipDuration, decimals: 3)),crop='x=\(exprs.xExpr):y=\(exprs.yExpr):w=\(dot(firstCrop.w)):h=\(dot(firstCrop.h)):exact=1',settb=1/9000,\(setptsFilter)"
+        }
+
+        guard let cropWExpr = exprs.wExpr, let cropHExpr = exprs.hExpr else { return nil }
+
+        // Zoom dinámico manteniendo salida estable:
+        // escalamos según el tamaño interpolado del crop y luego recortamos al tamaño base.
+        let zoomExpr =
+            "min(\(dot(firstCrop.w))/max(\(cropWExpr),1),\(dot(firstCrop.h))/max(\(cropHExpr),1))"
+        let scaledXExpr = "(\(exprs.xExpr))*\(zoomExpr)"
+        let scaledYExpr = "(\(exprs.yExpr))*\(zoomExpr)"
+
+        return
+            "trim=0:\(dot(exprs.clipDuration, decimals: 3)),scale=w='iw*\(zoomExpr)':h='ih*\(zoomExpr)':eval=frame,crop='x=\(scaledXExpr):y=\(scaledYExpr):w=\(dot(firstCrop.w)):h=\(dot(firstCrop.h)):exact=1',settb=1/9000,\(setptsFilter)"
+    }
+
+    static func buildEasingExpressions(
+        keyframes: [CropDynamicKeyframe],
+        sourceDuration: Double,
+        trimStart: Double?,
+        trimEnd: Double?,
+        timeVariable: String = "t"
+    ) -> DynamicCropExpressions? {
         let clipStart = resolvedClipStart(trimStart: trimStart, sourceDuration: sourceDuration)
         let clipEnd = resolvedClipEnd(
             trimEnd: trimEnd, sourceDuration: sourceDuration, start: clipStart)
-        return buildDynamicCropFilter(
-            start: clipStart,
-            end: clipEnd,
-            setptsFilter: setptsFilter,
-            cropMap: keyframes
-        )
-    }
-
-    
-    private static func buildDynamicCropFilter(
-        start: Double,
-        end: Double,
-        setptsFilter: String,
-        cropMap: [CropDynamicKeyframe]
-    ) -> String? {
-        guard end > start else { return nil }
-        let clipDuration = max(0.0, end - start)
+        guard clipEnd > clipStart else { return nil }
+        let clipDuration = max(0.0, clipEnd - clipStart)
         guard clipDuration > 0 else { return nil }
 
         let epsilon = 0.000001
-        let sorted = cropMap
-            .filter { point in point.time >= (start - epsilon) && point.time <= (end + epsilon) }
+        let sorted = keyframes
+            .filter { point in point.time >= (clipStart - epsilon) && point.time <= (clipEnd + epsilon) }
             .sorted { lhs, rhs in lhs.time < rhs.time }
         guard !sorted.isEmpty else { return nil }
 
@@ -58,8 +90,15 @@ extension CropDynamicKeyframe {
         let firstTime = parsedPoints[0].time
         let firstCrop = parsedPoints[0].crop
         if sorted.count == 1 {
-            return
-                "trim=0:\(dot(clipDuration, decimals: 3)),crop='x=\(dot(firstCrop.x)):y=\(dot(firstCrop.y)):w=\(dot(firstCrop.w)):h=\(dot(firstCrop.h)):exact=1',settb=1/9000,\(setptsFilter)"
+            return DynamicCropExpressions(
+                clipDuration: clipDuration,
+                firstCrop: firstCrop,
+                hasVariableSize: false,
+                xExpr: dot(firstCrop.x),
+                yExpr: dot(firstCrop.y),
+                wExpr: dot(firstCrop.w),
+                hExpr: dot(firstCrop.h)
+            )
         }
 
         let hasVariableSize = parsedPoints.contains {
@@ -88,7 +127,7 @@ extension CropDynamicKeyframe {
             let startTimeStr = dot(startTime, decimals: 3)
             let endTimeStr = dot(endTime, decimals: 3)
             let sectDurationStr = dot(sectDuration, decimals: 3)
-            let easeP = "((t-\(startTimeStr))/\(sectDurationStr))"
+            let easeP = "((\(timeVariable)-\(startTimeStr))/\(sectDurationStr))"
 
             guard
                 let easeX = getEasingExpression(
@@ -129,45 +168,100 @@ extension CropDynamicKeyframe {
             }
 
             if sect == nSects - 1 {
-                cropXExprParts.append("between(t, \(startTimeStr), \(endTimeStr))*\(easeX)")
-                cropYExprParts.append("between(t, \(startTimeStr), \(endTimeStr))*\(easeY)")
+                cropXExprParts.append("between(\(timeVariable),\(startTimeStr),\(endTimeStr))*\(easeX)")
+                cropYExprParts.append("between(\(timeVariable),\(startTimeStr),\(endTimeStr))*\(easeY)")
                 if let easeW, let easeH {
-                    cropWExprParts.append("between(t, \(startTimeStr), \(endTimeStr))*\(easeW)")
-                    cropHExprParts.append("between(t, \(startTimeStr), \(endTimeStr))*\(easeH)")
+                    cropWExprParts.append("between(\(timeVariable),\(startTimeStr),\(endTimeStr))*\(easeW)")
+                    cropHExprParts.append("between(\(timeVariable),\(startTimeStr),\(endTimeStr))*\(easeH)")
                 }
             } else {
-                cropXExprParts.append("(gte(t, \(startTimeStr))*lt(t, \(endTimeStr)))*\(easeX)")
-                cropYExprParts.append("(gte(t, \(startTimeStr))*lt(t, \(endTimeStr)))*\(easeY)")
+                cropXExprParts.append("(gte(\(timeVariable),\(startTimeStr))*lt(\(timeVariable),\(endTimeStr)))*\(easeX)")
+                cropYExprParts.append("(gte(\(timeVariable),\(startTimeStr))*lt(\(timeVariable),\(endTimeStr)))*\(easeY)")
                 if let easeW, let easeH {
-                    cropWExprParts.append("(gte(t, \(startTimeStr))*lt(t, \(endTimeStr)))*\(easeW)")
-                    cropHExprParts.append("(gte(t, \(startTimeStr))*lt(t, \(endTimeStr)))*\(easeH)")
+                    cropWExprParts.append("(gte(\(timeVariable),\(startTimeStr))*lt(\(timeVariable),\(endTimeStr)))*\(easeW)")
+                    cropHExprParts.append("(gte(\(timeVariable),\(startTimeStr))*lt(\(timeVariable),\(endTimeStr)))*\(easeH)")
                 }
             }
         }
 
         guard !cropXExprParts.isEmpty, !cropYExprParts.isEmpty else { return nil }
+        if hasVariableSize && (cropWExprParts.isEmpty || cropHExprParts.isEmpty) { return nil }
 
-        let cropXExpr = cropXExprParts.joined(separator: "+")
-        let cropYExpr = cropYExprParts.joined(separator: "+")
+        return DynamicCropExpressions(
+            clipDuration: clipDuration,
+            firstCrop: firstCrop,
+            hasVariableSize: hasVariableSize,
+            xExpr: cropXExprParts.joined(separator: "+"),
+            yExpr: cropYExprParts.joined(separator: "+"),
+            wExpr: hasVariableSize ? cropWExprParts.joined(separator: "+") : dot(firstCrop.w),
+            hExpr: hasVariableSize ? cropHExprParts.joined(separator: "+") : dot(firstCrop.h)
+        )
+    }
 
-        if !hasVariableSize {
-            return
-                "trim=0:\(dot(clipDuration, decimals: 3)),crop='x=\(cropXExpr):y=\(cropYExpr):w=\(dot(firstCrop.w)):h=\(dot(firstCrop.h)):exact=1',settb=1/9000,\(setptsFilter)"
+    /// Interpolates a normalized (0...1, top-left origin) rect from `keyframes` at `time`,
+    /// matching the easing strategy used by `buildEasingExpressions`.
+    static func interpolateNormalizedRect(
+        from keyframes: [CropDynamicKeyframe],
+        at time: Double,
+        videoSize: CGSize
+    ) -> CGRect? {
+        let sorted = keyframes.sorted { $0.time < $1.time }
+        guard !sorted.isEmpty,
+              abs(videoSize.width) > 0,
+              abs(videoSize.height) > 0 else { return nil }
+
+        let totalW = Double(max(1, abs(videoSize.width)))
+        let totalH = Double(max(1, abs(videoSize.height)))
+
+        if sorted.count == 1 {
+            guard let a = parseCrop(sorted[0].crop) else { return nil }
+            return clampNormalizedRect(CGRect(
+                x: a.x / totalW,
+                y: a.y / totalH,
+                width: a.w / totalW,
+                height: a.h / totalH
+            ))
         }
 
-        guard !cropWExprParts.isEmpty, !cropHExprParts.isEmpty else { return nil }
-        let cropWExpr = cropWExprParts.joined(separator: "+")
-        let cropHExpr = cropHExprParts.joined(separator: "+")
+        var before = sorted[0]
+        var after = sorted[sorted.count - 1]
+        for kf in sorted where kf.time <= time {
+            before = kf
+        }
+        for kf in sorted.reversed() where kf.time >= time {
+            after = kf
+        }
 
-        // Zoom dinámico manteniendo salida estable:
-        // escalamos según el tamaño interpolado del crop y luego recortamos al tamaño base.
-        let zoomExpr =
-            "min(\(dot(firstCrop.w))/max(\(cropWExpr),1),\(dot(firstCrop.h))/max(\(cropHExpr),1))"
-        let scaledXExpr = "(\(cropXExpr))*\(zoomExpr)"
-        let scaledYExpr = "(\(cropYExpr))*\(zoomExpr)"
+        guard let a = parseCrop(before.crop), let b = parseCrop(after.crop) else { return nil }
 
-        return
-            "trim=0:\(dot(clipDuration, decimals: 3)),scale=w='iw*\(zoomExpr)':h='ih*\(zoomExpr)':eval=frame,crop='x=\(scaledXExpr):y=\(scaledYExpr):w=\(dot(firstCrop.w)):h=\(dot(firstCrop.h)):exact=1',settb=1/9000,\(setptsFilter)"
+        let t: Double
+        if before.time >= after.time {
+            t = 0
+        } else {
+            t = min(max((time - before.time) / (after.time - before.time), 0), 1)
+        }
+
+        let ease = sorted.count > 4 ? t : 0.5 * (1.0 - cos(t * .pi))
+        let px = a.x + (b.x - a.x) * ease
+        let py = a.y + (b.y - a.y) * ease
+        let pw = a.w + (b.w - a.w) * ease
+        let ph = a.h + (b.h - a.h) * ease
+
+        return clampNormalizedRect(CGRect(
+            x: px / totalW,
+            y: py / totalH,
+            width: pw / totalW,
+            height: ph / totalH
+        ))
+    }
+
+    static func clampNormalizedRect(_ rect: CGRect) -> CGRect {
+        var normalized = rect
+        normalized.origin.x = max(0.0, min(1.0, normalized.origin.x))
+        normalized.origin.y = max(0.0, min(1.0, normalized.origin.y))
+        normalized.size.width = max(0.0001, min(1.0 - normalized.origin.x, normalized.size.width))
+        normalized.size.height = max(0.0001, min(1.0 - normalized.origin.y, normalized.size.height))
+        return normalized
     }
 
     private static func parseCrop(_ crop: String) -> (x: Double, y: Double, w: Double, h: Double)? {

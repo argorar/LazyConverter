@@ -483,6 +483,35 @@ class FFmpegConverter {
         var finalVideoPad = "[0:v]"
         var finalAudioPad = canKeepAudio ? "[0:a]" : ""
         var filterComplexArgs: [String] = []
+        var regionalColorApplied = false
+
+        func appendRegionalColorGraphIfNeeded() {
+            guard !regionalColorApplied,
+                  request.colorAdjustments.regionEnabled,
+                  request.colorAdjustments.hasColorChanges else { return }
+            let clipStart = request.trimSegments.map { $0.start }.min() ?? 0.0
+            let clipEnd = request.trimSegments.map { $0.end }.max() ?? sourceDuration
+            if !videoFilters.isEmpty {
+                let prefix = filterComplexArgs.isEmpty ? "" : ";"
+                filterComplexArgs.append("\(prefix)\(finalVideoPad)\(videoFilters.joined(separator: ","))[v_precolor]")
+                finalVideoPad = "[v_precolor]"
+                videoFilters.removeAll()
+            }
+            if let regionalGraph = request.colorAdjustments.toRegionalFFmpegFilterGraph(
+                inputPad: finalVideoPad,
+                outputPad: "[v_aftercolor]",
+                colorInfo: request.videoInfo?.colorInfo,
+                sourceDuration: sourceDuration,
+                trimStart: clipStart,
+                trimEnd: clipEnd,
+                videoSize: request.videoInfo?.videoSize
+            ) {
+                let prefix = filterComplexArgs.isEmpty ? "" : ";"
+                filterComplexArgs.append("\(prefix)\(regionalGraph)")
+                finalVideoPad = "[v_aftercolor]"
+                regionalColorApplied = true
+            }
+        }
 
         if segments.count > 1 {
             let n = segments.count
@@ -517,10 +546,8 @@ class FFmpegConverter {
             complexGraph += "\(concatInputs)concat=n=\(n):v=1:a=\(canKeepAudio ? 1 : 0)[v_concat]"
             finalVideoPad = "[v_concat]"
             if canKeepAudio {
-                complexGraph += "[a_concat];"
+                complexGraph += "[a_concat]"
                 finalAudioPad = "[a_concat]"
-            } else {
-                complexGraph += ";"
             }
             
             filterComplexArgs.append(complexGraph)
@@ -542,6 +569,9 @@ class FFmpegConverter {
         
         // crop
         if request.cropEnable {
+            // Apply regional color before output cropping so normalized coordinates align with the source frame.
+            appendRegionalColorGraphIfNeeded()
+
             if request.cropDynamicEnabled {
                 let clipStart = request.trimSegments.map { $0.start }.min() ?? 0.0
                 let clipEnd = request.trimSegments.map { $0.end }.max() ?? sourceDuration
@@ -594,7 +624,9 @@ class FFmpegConverter {
             videoFilters.append(denoiseFilter)
         }
 
-        if let colorFilter = request.colorAdjustments.toFFmpegFilter(colorInfo: request.videoInfo?.colorInfo) {
+        if request.colorAdjustments.regionEnabled {
+            appendRegionalColorGraphIfNeeded()
+        } else if let colorFilter = request.colorAdjustments.toFFmpegFilter(colorInfo: request.videoInfo?.colorInfo) {
             videoFilters.append(colorFilter)
         }
         
@@ -621,34 +653,32 @@ class FFmpegConverter {
         }
         
         if request.loopEnabled {
-            var graph = filterComplexArgs.joined(separator: " ")
+            var graph = filterComplexArgs.joined(separator: "")
+            if !graph.isEmpty && !graph.hasSuffix(";") { graph += ";" }
 
             if !videoFilters.isEmpty {
-                let separator = graph.isEmpty ? "" : " "
-                graph += "\(separator)\(finalVideoPad)\(videoFilters.joined(separator: ","))[v_proc];"
+                graph += "\(finalVideoPad)\(videoFilters.joined(separator: ","))[v_proc];"
                 finalVideoPad = "[v_proc]"
             }
 
             if canKeepAudio && !audioFilters.isEmpty {
-                let separator = graph.isEmpty ? "" : " "
-                graph += "\(separator)\(finalAudioPad)\(audioFilters.joined(separator: ","))[a_proc];"
+                graph += "\(finalAudioPad)\(audioFilters.joined(separator: ","))[a_proc];"
                 finalAudioPad = "[a_proc]"
             }
 
-            let separator = graph.isEmpty ? "" : " "
             if canKeepAudio {
-                graph += "\(separator)\(finalVideoPad)split=2[v_fwd][v_to_rev];[v_to_rev]reverse,setpts=PTS-STARTPTS[v_rev];\(finalAudioPad)asplit=2[a_fwd][a_to_rev];[a_to_rev]areverse,asetpts=PTS-STARTPTS[a_rev];[v_fwd][a_fwd][v_rev][a_rev]concat=n=2:v=1:a=1[v_loop][a_loop]"
+                graph += "\(finalVideoPad)split=2[v_fwd][v_to_rev];[v_to_rev]reverse,setpts=PTS-STARTPTS[v_rev];\(finalAudioPad)asplit=2[a_fwd][a_to_rev];[a_to_rev]areverse,asetpts=PTS-STARTPTS[a_rev];[v_fwd][a_fwd][v_rev][a_rev]concat=n=2:v=1:a=1[v_loop][a_loop]"
                 finalVideoPad = "[v_loop]"
                 finalAudioPad = "[a_loop]"
             } else {
-                graph += "\(separator)\(finalVideoPad)split=2[v_fwd][v_to_rev];[v_to_rev]reverse,setpts=PTS-STARTPTS[v_rev];[v_fwd][v_rev]concat=n=2:v=1:a=0[v_loop]"
+                graph += "\(finalVideoPad)split=2[v_fwd][v_to_rev];[v_to_rev]reverse,setpts=PTS-STARTPTS[v_rev];[v_fwd][v_rev]concat=n=2:v=1:a=0[v_loop]"
                 finalVideoPad = "[v_loop]"
             }
 
             arguments += ["-filter_complex", graph]
-            arguments += ["-map", finalVideoPad]
+            arguments += ["-map", finalVideoPad == "[0:v]" ? "0:v" : finalVideoPad]
             if canKeepAudio {
-                arguments += ["-map", finalAudioPad]
+                arguments += ["-map", finalAudioPad == "[0:a]" ? "0:a" : finalAudioPad]
             }
         } else if filterComplexArgs.isEmpty {
             if !videoFilters.isEmpty {
@@ -658,19 +688,21 @@ class FFmpegConverter {
                 arguments += ["-af", audioFilters.joined(separator: ",")]
             }
         } else {
-            var graph = filterComplexArgs.joined(separator: " ")
+            var graph = filterComplexArgs.joined(separator: "")
             if !videoFilters.isEmpty {
-                graph += " \(finalVideoPad)\(videoFilters.joined(separator: ","))[v_final]"
+                if !graph.isEmpty && !graph.hasSuffix(";") { graph += ";" }
+                graph += "\(finalVideoPad)\(videoFilters.joined(separator: ","))[v_final]"
                 finalVideoPad = "[v_final]"
             }
             if !audioFilters.isEmpty && canKeepAudio {
-                graph += " \(finalAudioPad)\(audioFilters.joined(separator: ","))[a_final]"
+                if !graph.isEmpty && !graph.hasSuffix(";") { graph += ";" }
+                graph += "\(finalAudioPad)\(audioFilters.joined(separator: ","))[a_final]"
                 finalAudioPad = "[a_final]"
             }
             arguments += ["-filter_complex", graph]
-            arguments += ["-map", finalVideoPad]
+            arguments += ["-map", finalVideoPad == "[0:v]" ? "0:v" : finalVideoPad]
             if canKeepAudio {
-                arguments += ["-map", finalAudioPad]
+                arguments += ["-map", finalAudioPad == "[0:a]" ? "0:a" : finalAudioPad]
             }
         }
 

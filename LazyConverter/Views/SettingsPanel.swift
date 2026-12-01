@@ -123,41 +123,13 @@ struct SettingsPanel: View {
                     Toggle(lang.t("crop.tracker"), isOn: $viewModel.cropTrackerEnabled)
                         .toggleStyle(.switch)
                     if viewModel.cropTrackerEnabled {
-                        if viewModel.isTrackingCrop {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(lang.t("crop.tracking"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(.accentColor)
-                                Button(action: {
-                                    viewModel.cancelCropTracking()
-                                }) {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundColor(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .help(lang.t("action.stop"))
-                            }
-                        } else {
-                            Button(action: {
-                                viewModel.calculateCropTracking()
-                            }) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: viewModel.hasTrackedCrop ? "checkmark.circle.fill" : "wand.and.stars")
-                                    Text(viewModel.hasTrackedCrop ? lang.t("crop.recalculate") : lang.t("crop.calculate"))
-                                    if viewModel.hasTrackedCrop && !viewModel.cropDynamicKeyframes.isEmpty {
-                                        Text("(\(viewModel.cropDynamicKeyframes.count))")
-                                            .font(.system(size: 9, weight: .regular, design: .monospaced))
-                                    }
-                                }
-                                .font(.system(size: 11, weight: .medium))
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .tint(viewModel.hasTrackedCrop ? .secondary : .accentColor)
-                            .disabled(viewModel.selectedFileURL == nil || viewModel.isProcessing)
-                        }
+                        trackerActionControls(
+                            isTracking: viewModel.isTrackingCrop,
+                            hasTracked: viewModel.hasTrackedCrop,
+                            keyframeCount: viewModel.cropDynamicKeyframes.count,
+                            onCalculate: { viewModel.calculateCropTracking() },
+                            onCancel: { viewModel.cancelCropTracking() }
+                        )
                     }
                     Spacer()
                 }
@@ -485,7 +457,55 @@ struct SettingsPanel: View {
                 defaultValue: ColorAdjustments.default.saturation
             )
 
-            if viewModel.videoInfo?.colorInfo.isHDR == true && viewModel.colorAdjustments.isModified {
+            Divider()
+                .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
+                    Toggle(lang.t("color.region_enable"), isOn: $viewModel.colorAdjustments.regionEnabled)
+                        .toggleStyle(.switch)
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    if viewModel.colorAdjustments.regionEnabled {
+                        if viewModel.colorAdjustments.regionDynamicEnabled {
+                            Text("\(lang.t("crop.keyframes")): \(viewModel.colorRegionDynamicKeyframes.count)")
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                        Button(action: {
+                            viewModel.isColorRegionOverlayVisible.toggle()
+                        }) {
+                            Image(systemName: viewModel.isColorRegionOverlayVisible ? "eye" : "eye.slash")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(viewModel.isColorRegionOverlayVisible ? .accentColor : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(lang.t("color.region_toggle_overlay"))
+                    }
+                }
+
+                if viewModel.colorAdjustments.regionEnabled {
+                    HStack(alignment: .center, spacing: 8) {
+                        Toggle(lang.t("crop.dynamic"), isOn: $viewModel.colorAdjustments.regionDynamicEnabled)
+                            .toggleStyle(.switch)
+                        Toggle(lang.t("crop.tracker"), isOn: $viewModel.colorRegionTrackerEnabled)
+                            .toggleStyle(.switch)
+                        if viewModel.colorRegionTrackerEnabled {
+                            trackerActionControls(
+                                isTracking: viewModel.isTrackingColorRegion,
+                                hasTracked: viewModel.hasTrackedColorRegion,
+                                keyframeCount: viewModel.colorRegionDynamicKeyframes.count,
+                                onCalculate: { viewModel.calculateColorRegionTracking() },
+                                onCancel: { viewModel.cancelColorRegionTracking() }
+                            )
+                        }
+                        Spacer()
+                    }
+                    .font(.system(size: 12))
+                }
+            }
+
+            if viewModel.videoInfo?.colorInfo.isHDR == true && viewModel.colorAdjustments.hasColorChanges {
                 Text(lang.t("color.hdr_note"))
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
@@ -495,6 +515,47 @@ struct SettingsPanel: View {
         .adaptiveCard(useGlass: theme.surfaceStyle == .glass, cornerRadius: 8, material: .hudWindow, fallbackColor: Color(nsColor: .separatorColor), fallbackOpacity: 0.3)
         .disabled(viewModel.superCompression)
         .opacity(viewModel.superCompression ? 0.5 : 1.0)
+    }
+
+    @ViewBuilder
+    private func trackerActionControls(
+        isTracking: Bool,
+        hasTracked: Bool,
+        keyframeCount: Int,
+        onCalculate: @escaping () -> Void,
+        onCancel: @escaping () -> Void
+    ) -> some View {
+        if isTracking {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(lang.t("crop.tracking"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.accentColor)
+                Button(action: onCancel) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(lang.t("action.stop"))
+            }
+        } else {
+            Button(action: onCalculate) {
+                HStack(spacing: 4) {
+                    Image(systemName: hasTracked ? "checkmark.circle.fill" : "wand.and.stars")
+                    Text(hasTracked ? lang.t("crop.recalculate") : lang.t("crop.calculate"))
+                    if hasTracked && keyframeCount > 0 {
+                        Text("(\(keyframeCount))")
+                            .font(.system(size: 9, weight: .regular, design: .monospaced))
+                    }
+                }
+                .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(hasTracked ? .secondary : .accentColor)
+            .disabled(viewModel.selectedFileURL == nil || viewModel.isProcessing)
+        }
     }
 
     @ViewBuilder

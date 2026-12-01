@@ -63,17 +63,38 @@ struct VideoPreviewPanel: View {
                                         showTrackerTarget: viewModel.cropTrackerEnabled,
                                         lockedAspectRatio: viewModel.cropDynamicLockedAspectRatio ?? viewModel.effectiveLockedNormalizedAspectRatio,
                                         onCropDragged: { cropRect in
-                                            let playerTime = player?.currentTime().seconds
-                                            let currentFrameTime: Double
-                                            if let playerTime, playerTime.isFinite {
-                                                currentFrameTime = playerTime
-                                            } else {
-                                                currentFrameTime = currentTime
-                                            }
+                                            let currentFrameTime = currentOverlayTime()
                                             viewModel.recordDynamicCrop(
-                                                at: max(0, currentFrameTime),
+                                                at: currentFrameTime,
                                                 frameRate: videoInfo?.frameRate,
                                                 cropRect: cropRect
+                                            )
+                                        }
+                                    )
+                                }
+
+                                if viewModel.colorAdjustments.regionEnabled && viewModel.isColorRegionOverlayVisible {
+                                    CropOverlayView(
+                                        cropRect: $viewModel.colorAdjustments.regionRect,
+                                        isDraggingCrop: $viewModel.isDraggingColorRegion,
+                                        trackerPivot: $viewModel.colorRegionTrackerPivot,
+                                        trackerScale: $viewModel.colorRegionTrackerScale,
+                                        videoSize: CGSize(
+                                            width: Double(abs(videoInfo?.videoSize.width ?? 200)),
+                                            height: Double(abs(videoInfo?.videoSize.height ?? 500))),
+                                        playerFrame: CGRect(
+                                            x: 0, y: 0, width: geo.size.width,
+                                            height: geo.size.height),
+                                        showTrackerTarget: viewModel.colorRegionTrackerEnabled,
+                                        lockedAspectRatio: viewModel.colorRegionLockedAspectRatio,
+                                        dimOutside: false,
+                                        borderColor: .cyan,
+                                        onCropDragged: { regionRect in
+                                            let currentFrameTime = currentOverlayTime()
+                                            viewModel.recordDynamicColorRegion(
+                                                at: currentFrameTime,
+                                                frameRate: videoInfo?.frameRate,
+                                                rect: regionRect
                                             )
                                         }
                                     )
@@ -118,7 +139,12 @@ struct VideoPreviewPanel: View {
                                 }
                             }
                         }
-                        .allowsHitTesting(viewModel.cropEnabled || viewModel.watermarkConfig.isEnabled || viewModel.dynamicSpeedEnabled)
+                        .allowsHitTesting(
+                            viewModel.cropEnabled
+                            || (viewModel.colorAdjustments.regionEnabled && viewModel.isColorRegionOverlayVisible)
+                            || viewModel.watermarkConfig.isEnabled
+                            || viewModel.dynamicSpeedEnabled
+                        )
                     }
             } else {
                 ZStack {
@@ -278,7 +304,9 @@ struct VideoPreviewPanel: View {
             handleScrubPositionChanged(newValue)
         }
         .onChange(of: viewModel.colorAdjustments) { oldValue, newValue in
-            applyVideoFilters()
+            if oldValue.needsPreviewRebuild(comparedTo: newValue) {
+                applyVideoFilters()
+            }
         }
         .onChange(of: viewModel.trimSegments) { oldValue, newValue in
             if let player = player {
@@ -425,6 +453,7 @@ struct VideoPreviewPanel: View {
             viewModel.liveCurrentTime = targetSeconds
         }
         viewModel.updateCropRectFromDynamicKeyframes(at: targetSeconds)
+        viewModel.updateColorRegionRectFromDynamicKeyframes(at: targetSeconds)
 
         // Consume event so parent ScrollView does not move while seeking.
         return nil
@@ -518,7 +547,7 @@ struct VideoPreviewPanel: View {
                     }
                 }
                 if timeChanged && !isUserScrubbing {
-                    viewModel.updateCropRectFromDynamicKeyframes(at: newTime)
+                    syncDynamicOverlays(at: newTime)
                 }
             }
         }
@@ -620,7 +649,7 @@ struct VideoPreviewPanel: View {
                 if abs(self.viewModel.liveCurrentTime - boundedSeconds) > 0.01 {
                     self.viewModel.liveCurrentTime = boundedSeconds
                 }
-                self.viewModel.updateCropRectFromDynamicKeyframes(at: boundedSeconds)
+                self.syncDynamicOverlays(at: boundedSeconds)
 
                 if keepPlaying {
                     self.updatePlayerRate(self.viewModel.speedPercent)
@@ -705,7 +734,32 @@ struct VideoPreviewPanel: View {
             counter += 1
         }
 
-        let snapshotColorFilter = viewModel.colorAdjustments.toFFmpegFilter(colorInfo: videoInfo?.colorInfo)
+        let regionalSnapGraph: String? = {
+            guard viewModel.colorAdjustments.regionEnabled, viewModel.colorAdjustments.hasColorChanges else {
+                return nil
+            }
+            var snapAdjustments = viewModel.colorAdjustments
+            if snapAdjustments.regionDynamicEnabled,
+               !snapAdjustments.regionDynamicKeyframes.isEmpty,
+               let size = videoInfo?.videoSize,
+               let resolvedRect = CropDynamicKeyframe.interpolateNormalizedRect(
+                   from: snapAdjustments.regionDynamicKeyframes,
+                   at: seconds,
+                   videoSize: size
+               )
+            {
+                snapAdjustments.regionRect = resolvedRect
+            }
+            snapAdjustments.regionDynamicEnabled = false
+            return snapAdjustments.toRegionalFFmpegFilterGraph(
+                inputPad: "[0:v]",
+                outputPad: "[v_snap]",
+                colorInfo: videoInfo?.colorInfo
+            )
+        }()
+        let snapshotColorFilter = regionalSnapGraph == nil
+            ? viewModel.colorAdjustments.toFFmpegFilter(colorInfo: videoInfo?.colorInfo)
+            : nil
 
         Task.detached(priority: .userInitiated) {
             let process = Process()
@@ -714,7 +768,9 @@ struct VideoPreviewPanel: View {
                 "-ss", String(format: "%.3f", seconds),
                 "-i", inputURL.path
             ]
-            if let snapshotColorFilter {
+            if let regionalSnapGraph {
+                args += ["-filter_complex", regionalSnapGraph, "-map", "[v_snap]"]
+            } else if let snapshotColorFilter {
                 args += ["-vf", snapshotColorFilter]
             }
             args += [
@@ -773,7 +829,19 @@ struct VideoPreviewPanel: View {
 
         if abs(currentTime - bounded) > 0.01 { currentTime = bounded }
         if abs(viewModel.liveCurrentTime - bounded) > 0.01 { viewModel.liveCurrentTime = bounded }
-        viewModel.updateCropRectFromDynamicKeyframes(at: bounded)
+        syncDynamicOverlays(at: bounded)
+    }
+
+    private func currentOverlayTime() -> Double {
+        if let playerTime = player?.currentTime().seconds, playerTime.isFinite {
+            return max(0, playerTime)
+        }
+        return max(0, currentTime)
+    }
+
+    private func syncDynamicOverlays(at time: Double) {
+        viewModel.updateCropRectFromDynamicKeyframes(at: time)
+        viewModel.updateColorRegionRectFromDynamicKeyframes(at: time)
     }
 
     private func startScrubbingSession() {
@@ -888,7 +956,7 @@ struct VideoPreviewPanel: View {
         let adjustments = viewModel.colorAdjustments
         let colorInfo = videoInfo?.colorInfo
 
-        if !adjustments.isModified {
+        if !adjustments.hasColorChanges {
             playerItem.videoComposition = nil
             return
         }
@@ -900,7 +968,11 @@ struct VideoPreviewPanel: View {
             AVVideoComposition.videoComposition(
                 with: asset,
                 applyingCIFiltersWithHandler: { request in
-                    let outputImage = adjustments.applying(to: request.sourceImage, colorInfo: colorInfo)
+                    let outputImage = adjustments.applying(
+                        to: request.sourceImage,
+                        atTime: request.compositionTime.seconds,
+                        colorInfo: colorInfo
+                    )
                     request.finish(with: outputImage, context: nil)
                 }
             ) { composition, _ in

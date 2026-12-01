@@ -17,6 +17,8 @@ struct CropOverlayView: View {
     let playerFrame: CGRect
     let showTrackerTarget: Bool
     let lockedAspectRatio: CGFloat?
+    var dimOutside: Bool = true
+    var borderColor: Color = .white
     let onCropDragged: ((CGRect) -> Void)?
 
     enum Corner { case topLeft, topRight, bottomLeft, bottomRight, body }
@@ -61,24 +63,26 @@ struct CropOverlayView: View {
             )
 
             ZStack {
-                // Fondo oscuro SOLO en área del video, con hueco transparente en el recorte
-                Rectangle()
-                    .fill(Color.black.opacity(0.4))
-                    .frame(width: videoFrame.width, height: videoFrame.height)
-                    .position(x: videoFrame.midX, y: videoFrame.midY)
-                    .overlay(
-                        Rectangle()
-                            .fill(Color.black)
-                            .frame(width: cropPixelRect.width, height: cropPixelRect.height)
-                            .position(x: cropPixelRect.midX, y: cropPixelRect.midY)
-                            .blendMode(.destinationOut)
-                    )
-                    .compositingGroup()
-                    .allowsHitTesting(false)
+                if dimOutside {
+                    // Fondo oscuro SOLO en área del video, con hueco transparente en el recorte
+                    Rectangle()
+                        .fill(Color.black.opacity(0.4))
+                        .frame(width: videoFrame.width, height: videoFrame.height)
+                        .position(x: videoFrame.midX, y: videoFrame.midY)
+                        .overlay(
+                            Rectangle()
+                                .fill(Color.black)
+                                .frame(width: cropPixelRect.width, height: cropPixelRect.height)
+                                .position(x: cropPixelRect.midX, y: cropPixelRect.midY)
+                                .blendMode(.destinationOut)
+                        )
+                        .compositingGroup()
+                        .allowsHitTesting(false)
+                }
 
-                // Borde del crop
+                // Borde del área
                 Rectangle()
-                    .stroke(Color.white, lineWidth: 2)
+                    .stroke(borderColor, lineWidth: 2)
                     .frame(width: cropPixelRect.width, height: cropPixelRect.height)
                     .position(x: cropPixelRect.midX, y: cropPixelRect.midY)
                     .allowsHitTesting(false)
