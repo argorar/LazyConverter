@@ -9,6 +9,7 @@ import Combine
 import AVFoundation
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MergeClipMeta {
     let thumbnail: NSImage?
@@ -40,6 +41,9 @@ class MergeVideosViewModel: NSObject, ObservableObject {
     private var timeObserverToken: Any?
     private var currentPreviewGenID: UUID?
     private var assetDurations: [URL: Double] = [:]
+    private var previewClipRanges: [(url: URL, start: Double, end: Double)] = []
+    private var isSeekingPreview = false
+    private var seekGeneration: Int = 0
     
     override init() {
         super.init()
@@ -72,6 +76,9 @@ class MergeVideosViewModel: NSObject, ObservableObject {
     }
 
     func startTime(for url: URL) -> Double {
+        if let range = previewClipRanges.first(where: { $0.url == url }) {
+            return range.start
+        }
         guard let targetIndex = selectedVideoURLs.firstIndex(of: url) else { return 0 }
         var sum: Double = 0
         for i in 0..<targetIndex {
@@ -83,7 +90,7 @@ class MergeVideosViewModel: NSObject, ObservableObject {
     private func setupTimeObserver() {
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserverToken = previewPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            guard let self else { return }
+            guard let self, !self.isSeekingPreview else { return }
             let sec = time.seconds
             guard sec.isFinite && sec >= 0 else { return }
             self.updateActiveClipForCurrentTime(sec)
@@ -93,6 +100,20 @@ class MergeVideosViewModel: NSObject, ObservableObject {
     private func updateActiveClipForCurrentTime(_ sec: Double) {
         guard !selectedVideoURLs.isEmpty else {
             selectedPreviewURL = nil
+            return
+        }
+        if !previewClipRanges.isEmpty {
+            for range in previewClipRanges {
+                if sec < range.end - 0.001 {
+                    if selectedPreviewURL != range.url {
+                        selectedPreviewURL = range.url
+                    }
+                    return
+                }
+            }
+            if let last = previewClipRanges.last?.url, selectedPreviewURL != last {
+                selectedPreviewURL = last
+            }
             return
         }
         var accumulated: Double = 0
@@ -142,27 +163,62 @@ class MergeVideosViewModel: NSObject, ObservableObject {
         panel.allowedContentTypes = [.movie, .video, .quickTimeMovie, .mpeg4Movie, .avi]
         
         if panel.runModal() == .OK {
-            let newURLs = panel.urls.filter { !self.selectedVideoURLs.contains($0) }
-            guard !newURLs.isEmpty else { return }
-            self.selectedVideoURLs.append(contentsOf: newURLs)
-            self.errorMessage = nil
-            for url in newURLs { loadClipMeta(for: url) }
-            if selectedPreviewURL == nil {
-                selectedPreviewURL = selectedVideoURLs.first
-            }
-            updateConcatenatedPreview()
+            addVideos(urls: panel.urls)
         }
+    }
+
+    @discardableResult
+    func addVideos(urls: [URL]) -> Bool {
+        let validExtensions = ["mov", "mp4", "avi", "m4v", "mkv", "webm"]
+        let videoURLs = urls.filter { url in
+            if let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType,
+               [UTType.movie, .video, .quickTimeMovie, .mpeg4Movie, .avi].contains(where: { type.conforms(to: $0) }) {
+                return true
+            }
+            return validExtensions.contains(url.pathExtension.lowercased())
+        }
+        let newURLs = videoURLs.filter { !selectedVideoURLs.contains($0) }
+        guard !newURLs.isEmpty else { return false }
+        selectedVideoURLs.append(contentsOf: newURLs)
+        errorMessage = nil
+        for url in newURLs { loadClipMeta(for: url) }
+        if selectedPreviewURL == nil {
+            selectedPreviewURL = selectedVideoURLs.first
+        }
+        updateConcatenatedPreview()
+        return true
     }
 
     func selectForPreview(_ url: URL) {
         selectedPreviewURL = url
-        let targetSec = startTime(for: url)
-        let time = CMTime(seconds: targetSec, preferredTimescale: 600)
-        previewPlayer.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        let targetSec: Double
+        if let range = previewClipRanges.first(where: { $0.url == url }) {
+            let nudge = min(0.002, max(0, (range.end - range.start) * 0.1))
+            targetSec = range.start + nudge
+        } else {
+            targetSec = startTime(for: url)
+        }
+        seekPreview(toSeconds: targetSec)
+    }
+
+    private func seekPreview(toSeconds seconds: Double) {
+        seekGeneration &+= 1
+        let gen = seekGeneration
+        isSeekingPreview = true
+        let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        previewPlayer.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.seekGeneration == gen else { return }
+                self.isSeekingPreview = false
+            }
+        }
     }
 
     func stopPreview() {
         currentPreviewGenID = nil
+        seekGeneration &+= 1
+        isSeekingPreview = false
+        previewClipRanges.removeAll()
         previewPlayer.pause()
         previewPlayer.replaceCurrentItem(with: nil)
     }
@@ -368,8 +424,10 @@ class MergeVideosViewModel: NSObject, ObservableObject {
 
             var cursor = CMTime.zero
             var instructions: [AVMutableVideoCompositionInstruction] = []
+            var builtRanges: [(url: URL, start: Double, end: Double)] = []
 
             for clip in loadedClips {
+                let startSec = cursor.seconds
                 let timeRange = CMTimeRange(start: .zero, duration: clip.duration)
                 let insertRange = CMTimeRange(start: cursor, duration: clip.duration)
 
@@ -403,6 +461,7 @@ class MergeVideosViewModel: NSObject, ObservableObject {
                 }
 
                 cursor = cursor + clip.duration
+                builtRanges.append((url: clip.url, start: startSec, end: cursor.seconds))
             }
 
             if let music {
@@ -439,6 +498,8 @@ class MergeVideosViewModel: NSObject, ObservableObject {
                 guard let self, self.currentPreviewGenID == genID else { return }
                 self.isBuildingPreview = false
                 self.previewTargetSize = targetSize
+                self.previewClipRanges = builtRanges
+                self.isSeekingPreview = false
 
                 let playerItem = AVPlayerItem(asset: comp)
                 if let videoComp {
@@ -449,8 +510,7 @@ class MergeVideosViewModel: NSObject, ObservableObject {
                 self.previewPlayer.replaceCurrentItem(with: playerItem)
 
                 if let seekTarget = effectiveSeekTo {
-                    let targetCM = CMTime(seconds: min(seekTarget, cursor.seconds), preferredTimescale: 600)
-                    self.previewPlayer.seek(to: targetCM, toleranceBefore: .zero, toleranceAfter: .zero)
+                    self.seekPreview(toSeconds: min(seekTarget, cursor.seconds))
                 }
 
                 if wasPlaying {

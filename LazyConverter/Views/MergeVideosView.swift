@@ -12,6 +12,8 @@ import AVKit
 struct MergeVideosView: View {
     @EnvironmentObject var lang: LanguageManager
     @StateObject private var viewModel = MergeVideosViewModel()
+    @State private var leftEmptyHeight: CGFloat = 0
+    @State private var isDropTargeted = false
 
     private var surfaceBackground: Color { Color(nsColor: .textBackgroundColor).opacity(0.45) }
     private var hairlineColor: Color { Color.primary.opacity(0.08) }
@@ -37,35 +39,46 @@ struct MergeVideosView: View {
             HStack(alignment: .top, spacing: 16) {
                 VStack(spacing: 12) {
                     // Clip List
-                    if viewModel.selectedVideoURLs.isEmpty {
-                        VStack(spacing: 8) {
-                            Spacer()
-                            Image(systemName: "film")
-                                .font(.system(size: 28, weight: .regular))
-                                .foregroundColor(.secondary.opacity(0.5))
-                            Text(lang.t("merge.empty_state"))
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .multilineTextAlignment(.center)
-                            Spacer()
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(surfaceBackground)
-                        .cornerRadius(8)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairlineColor, lineWidth: 1))
-                    } else {
-                        ScrollView {
-                            LazyVStack(spacing: 4) {
-                                ForEach(Array(viewModel.selectedVideoURLs.enumerated()), id: \.offset) { index, url in
-                                    clipRow(index: index, url: url)
+                    Group {
+                        if viewModel.selectedVideoURLs.isEmpty {
+                            emptyStatePlaceholder(
+                                systemName: "film",
+                                message: lang.t("merge.empty_state")
+                            )
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if !viewModel.isProcessing {
+                                    viewModel.openFileSelector()
                                 }
                             }
-                            .padding(8)
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.size.height
+                            } action: { newHeight in
+                                leftEmptyHeight = newHeight
+                            }
+                        } else {
+                            ScrollView {
+                                LazyVStack(spacing: 4) {
+                                    ForEach(Array(viewModel.selectedVideoURLs.enumerated()), id: \.offset) { index, url in
+                                        clipRow(index: index, url: url)
+                                    }
+                                }
+                                .padding(8)
+                            }
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(surfaceBackground)
-                        .cornerRadius(8)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairlineColor, lineWidth: 1))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(surfaceBackground)
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(isDropTargeted ? Color.accentColor : hairlineColor, lineWidth: isDropTargeted ? 2 : 1)
+                    )
+                    .dropDestination(for: URL.self) { urls, _ in
+                        guard !viewModel.isProcessing else { return false }
+                        return viewModel.addVideos(urls: urls)
+                    } isTargeted: { targeted in
+                        isDropTargeted = targeted
                     }
 
                     // Music Selection
@@ -392,6 +405,12 @@ struct MergeVideosView: View {
                         let activeURL = viewModel.selectedPreviewURL ?? viewModel.selectedVideoURLs.first
                         let activeMeta = activeURL.flatMap { viewModel.clipMeta[$0] }
                         let origRes = activeMeta?.resolutionText
+                        let totalDur = viewModel.totalDuration
+                        let durText = totalDur > 0 ? MergeVideosViewModel.formatDuration(totalDur) : ""
+                        let resText = viewModel.previewResolutionText
+                        let outputResText = (!resText.isEmpty && resText != origRes) ? "\(resText)" : ""
+                        let details = [outputResText, durText].filter { !$0.isEmpty }.joined(separator: " · ")
+                        let hasSize = (activeMeta?.fileSizeBytes ?? 0) > 0
 
                         if let origRes, !origRes.isEmpty {
                             HStack(spacing: 3) {
@@ -404,16 +423,31 @@ struct MergeVideosView: View {
                             .monospacedDigit()
                             .foregroundColor(.secondary)
 
-                            Text("·")
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary.opacity(0.5))
+                            if hasSize || !details.isEmpty {
+                                Text("·")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary.opacity(0.5))
+                            }
                         }
 
-                        let totalDur = viewModel.totalDuration
-                        let durText = totalDur > 0 ? MergeVideosViewModel.formatDuration(totalDur) : ""
-                        let resText = viewModel.previewResolutionText
-                        let outputResText = (!resText.isEmpty && resText != origRes) ? "\(resText)" : ""
-                        let details = [outputResText, durText].filter { !$0.isEmpty }.joined(separator: " · ")
+                        if let sizeBytes = activeMeta?.fileSizeBytes, sizeBytes > 0 {
+                            HStack(spacing: 3) {
+                                Image(systemName: "internaldrive")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                Text(ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file))
+                            }
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+
+                            if !details.isEmpty {
+                                Text("·")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary.opacity(0.5))
+                            }
+                        }
+
                         if !details.isEmpty {
                             Text(details)
                                 .font(.system(size: 11))
@@ -425,15 +459,18 @@ struct MergeVideosView: View {
                 .padding(12)
                 .background(surfaceBackground)
             } else {
-                VStack(spacing: 8) {
-                    Spacer()
-                    Image(systemName: "play.rectangle")
-                        .font(.system(size: 28, weight: .regular))
-                        .foregroundColor(.secondary.opacity(0.45))
-                    Text(lang.t("merge.preview_empty"))
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                    Spacer()
+                VStack(spacing: 0) {
+                    emptyStatePlaceholder(
+                        systemName: "play.rectangle",
+                        message: lang.t("merge.preview_empty")
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: leftEmptyHeight > 0 ? leftEmptyHeight : nil)
+                    .frame(maxHeight: leftEmptyHeight > 0 ? nil : .infinity)
+
+                    if leftEmptyHeight > 0 {
+                        Spacer(minLength: 0)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(surfaceBackground)
@@ -441,5 +478,23 @@ struct MergeVideosView: View {
         }
         .cornerRadius(8)
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(hairlineColor, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func emptyStatePlaceholder(systemName: String, message: String) -> some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: systemName)
+                .font(.system(size: 48))
+                .foregroundColor(.accentColor)
+                .frame(height: 52)
+            Text(message)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 34, alignment: .top)
+            Spacer()
+        }
     }
 }
